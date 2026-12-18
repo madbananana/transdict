@@ -77,6 +77,10 @@ func stageFromImage(dmg, target string) (string, error) {
 		_ = os.RemoveAll(staged)
 		return "", fmt.Errorf("复制应用失败：%s", firstLine(out, err))
 	}
+	// Strip extended attributes (quarantine/Finder detritus copied from the DMG)
+	// before re-signing so codesign never fails with "detritus not allowed" and
+	// Gatekeeper never stalls the post-update relaunch.
+	_ = exec.Command("/usr/bin/xattr", "-cr", staged).Run()
 	signStaged(staged)
 	return staged, nil
 }
@@ -166,11 +170,8 @@ func appInImage(mount, target string) (string, error) {
 	return first, nil
 }
 
-// startReplacer leaves a detached shell waiting on this process. It moves the
-// old bundle aside, drops the staged one in its place, opens it, and only then
-// deletes the backup; a failed swap puts the old bundle back.
-func startReplacer(target, staged string) error {
-	script := fmt.Sprintf(`#!/bin/sh
+func replacerScript(pid int) string {
+	return fmt.Sprintf(`#!/bin/sh
 trap 'rm -f "$0"' EXIT
 while kill -0 %d 2>/dev/null; do sleep 0.2; done
 target="$1"
@@ -179,13 +180,24 @@ old="${target}.old"
 rm -rf "$old"
 mv "$target" "$old" || { rm -rf "$staged"; exit 1; }
 if mv "$staged" "$target"; then
-  /usr/bin/open "$target"
-  sleep 2
+  # Remove the old bundle before relaunching and refresh LaunchServices so macOS
+  # never resolves the moved backup inode or keeps stale Info.plist metadata.
   rm -rf "$old"
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$target" >/dev/null 2>&1 || true
+  sleep 0.3
+  /usr/bin/open -n "$target" || /usr/bin/open "$target"
 else
   mv "$old" "$target"
 fi
-`, os.Getpid())
+`, pid)
+}
+
+// startReplacer leaves a detached shell waiting on this process. It moves the
+// old bundle aside, drops the staged one in its place, clears the backup and
+// refreshes LaunchServices, then opens the new bundle; a failed swap restores
+// the old bundle.
+func startReplacer(target, staged string) error {
+	script := replacerScript(os.Getpid())
 	scriptFile, err := os.CreateTemp("", "transdict-update-*.sh")
 	if err != nil {
 		return err

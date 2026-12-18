@@ -4,17 +4,28 @@ All notable changes to **Transdict** are documented in this file.
 
 ## [Unreleased]
 
-### Build, Release & Documentation
-- Refactored `.github/workflows/release.yml` for zero GitHub Actions storage/quota waste:
-  - Added Linux `verify` gate job (`npm ci && npm test && npm run build`, `go vet`, `go test -race`) before launching macOS / Windows / Linux build runners.
-  - Added explicit `timeout-minutes` on every job and capped `upload-artifact` to `retention-days: 1`.
-  - Switched release publishing to idempotent `gh release` CLI with generated `SHA256SUMS.txt` while preserving annotated tag release notes and auto-updater asset filenames.
-  - Added automatic post-publish cleanup of temporary workflow artifacts and non-reusable tag-scoped caches.
-- Added `.github/workflows/ci.yml` scoped strictly to `pull_request` and `workflow_dispatch` (zero Actions runs on routine pushes to `main`).
-- Fixed Windows NSIS `INFO_PRODUCTVERSION` stamping in `build/stamp-version.mjs` and refactored version stamping to idempotent field-targeted updates.
-- Preserved and hardened `build/stamp-bundle-version.mjs` and unified universal `apple-translate` Swift helper compilation in `build/darwin/Taskfile.yml`.
-- Fixed Linux packaging metadata (`homepage` in `nfpm.yaml`, `CATEGORIES=Utility;` in `build/linux/Taskfile.yml`), removed dead Wails3 mobile/docker/server scaffold, and tightened `.gitignore`.
-- Added local `wails3 task verify` and `wails3 task release:local:darwin` tasks, rewritten `README.md`, `CHANGELOG.md`, and `docs/development.md`.
+## [v0.2.0] - 2026-12-18
+
+### 产品体验与前端重构
+- 彻底拆分前端单体文件与 5048 行旧样式表，建立 WCAG AA（≥4.5:1）深浅主题设计系统、按窗口 `React.lazy` 懒加载与 Vitest + RTL 测试体系（150 项测试）。
+- 重构主查询面板与结果卡片：紧凑顶栏 + 直达设置与关闭入口、自适应输入区 + 可折叠 AI 改写条、引导型空态与最近查询快选、去重词典首条释义、实心高对比模型切换菜单、统一音标/TTS 音频通道（消除叠音）。
+- 重构设置中心与辅助窗口：左侧导航栏 + 全局设置实时搜索、语义化 Toast 状态提示、历史与收藏页接入实时搜索/按服务筛选/标星、服务自动选中与可访问快捷键录入、Anki 防抖保存；修复更新窗口下载速度恒为 0 的 Bug，新增日志工具栏与 OCR 一键翻译。
+- 修复 Windows/Linux 应用内快捷键失效、Markdown 行内代码块破坏、正则 HTML 净化 XSS 风险（改用 `DOMParser` 白名单）及未捕获 Promise 拒绝。
+
+### 后端架构、性能与安全
+- 拆分 `internal/query`、`internal/cli`、`internal/gui` 巨型文件，引入泛型有序提供商注册表。
+- 修复 Prompt 模式下 LLM 重复调用两次（双倍计费）、流式输出每秒 12.5 次抢占系统焦点、macOS 截屏 CGO 空指针风险、划词与窗口锁竞态。
+- 补齐 Gemini / Claude / Ollama 流式翻译、修复 DeepL 鉴权头、代理自动放行回环地址（修复 Ollama）、历史淘汰保护收藏夹、日志运行时轮转与密钥脱敏。
+- 独立拆出 `internal/localapi`，加固回环 `Host`/`Origin`/`Content-Type` 防 DNS 重绑定与 CSRF 校验，并实现真实 SSE `/streamTranslate`。
+
+### 自动更新（Windows & macOS）
+- **Windows**：修复更新后仍启动旧版/需手动重启才显示新版本的问题——静默与交互安装显式传入 `/D=<当前安装目录>`，修复 PowerShell 5.1 提权子进程 `$null -ne 0` 误判重复弹窗，NSIS 安装前先将可能被占用的旧 `transdict.exe` 重命名腾位（`.old` + `/REBOOTOK` 清理），并结合 PE 版本号 + SHA-256 哈希双校验确认新二进制真正落盘后再启动；修复 Windows 安装器与控制面板 `DisplayVersion` 卡在 `0.1.0` 的问题。
+- **macOS**：`ditto` 后先清理扩展属性（`xattr -cr`）再重签以防权限丢失；替换完成后先删 `.old` 并刷新 LaunchServices（`lsregister -f`）再以 `open -n` 启动新版本。
+- 更新下载增加 `SHA256SUMS.txt` 兜底校验与强制 HTTPS 检查。
+
+### 构建、发布与 GitHub 额度优化
+- 对齐 `daps-hub` 重写 `.github/workflows/release.yml`：新增 `ubuntu-24.04` `verify` 前置门禁、全作业 `timeout-minutes` 封顶、临时产物 `retention-days: 1`、生成 `SHA256SUMS.txt` 并严格兼容自动更新文件名，发布成功后自动清理临时产物与 Tag 缓存。
+- 新增仅限 `pull_request` / `workflow_dispatch` 触发的 `.github/workflows/ci.yml`（日常推送 0 额度消耗），清理 49 个无用移动/服务端脚手架并重写完整中英文档。
 
 ## [v0.1.16] - 2026-11-19
 - Windows 截图翻译改用实时框选：直接透出运行中的屏幕，松开后才按显示器 DPI 缩放截取选区，消除黑屏与卡顿。

@@ -85,96 +85,172 @@ function Write-Log([string]$Text) {
   }
 }
 
-# The version resource is the proof that the file on disk really was replaced;
-# reading it while the installer is still writing fails, which is why the
-# wait below polls instead of asking once.
+# The version resource and SHA-256 hash prove that the binary on disk was
+# genuinely replaced; reading them while the installer is still writing can
+# fail briefly, so Wait-Installed polls until both version and content land.
 function Get-ExeVersion([string]$Path) {
   try {
-    $info = (Get-Item -LiteralPath $Path).VersionInfo
+    $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($Path)
     if ($info.ProductVersion) { return [string]$info.ProductVersion }
-    return [string]$info.FileVersion
+    if ($info.FileVersion) { return [string]$info.FileVersion }
+    return ''
   } catch {
     return ''
   }
 }
 
-function Test-VersionAtLeast([string]$Have, [string]$Want) {
-  $a = ($Have -replace '^[^0-9]*', '') -replace '[^0-9.].*$', ''
-  $b = ($Want -replace '^[^0-9]*', '') -replace '[^0-9.].*$', ''
-  if (-not $a -or -not $b) { return $false }
+function Get-FileSha256([string]$Path) {
   try {
-    return ([version]$a -ge [version]$b)
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
   } catch {
-    return $false
+    return ''
   }
 }
 
-function Wait-Installed([string]$Path, [string]$Want, [int]$Seconds) {
+function Parse-VersionParts([string]$Raw) {
+  $clean = ($Raw -replace '^[^0-9]*', '') -replace '[^0-9.].*$', ''
+  if (-not $clean) { return $null }
+  $parts = $clean.Split('.')
+  $out = @(0, 0, 0, 0)
+  for ($i = 0; $i -lt 4 -and $i -lt $parts.Length; $i++) {
+    $n = 0
+    if (-not [int]::TryParse($parts[$i], [ref]$n)) { return $null }
+    $out[$i] = $n
+  }
+  return ,$out
+}
+
+function Test-VersionAtLeast([string]$Have, [string]$Want) {
+  $a = Parse-VersionParts $Have
+  $b = Parse-VersionParts $Want
+  if ($null -eq $a -or $null -eq $b) { return $false }
+  for ($i = 0; $i -lt 4; $i++) {
+    if ($a[$i] -gt $b[$i]) { return $true }
+    if ($a[$i] -lt $b[$i]) { return $false }
+  }
+  return $true
+}
+
+function Wait-Installed([string]$Path, [string]$Want, [string]$BeforeHash, [int]$Seconds) {
   $deadline = (Get-Date).AddSeconds($Seconds)
   while ((Get-Date) -lt $deadline) {
-    if (Test-VersionAtLeast (Get-ExeVersion $Path) $Want) { return $true }
+    $ver = Get-ExeVersion $Path
+    $hash = Get-FileSha256 $Path
+    $verOk = (-not $Want) -or (Test-VersionAtLeast $ver $Want)
+    $changed = (-not $BeforeHash) -or ($hash -and ($hash -ne $BeforeHash))
+    if ($verOk -and $changed) { return $true }
     Start-Sleep -Milliseconds 500
   }
   return $false
 }
 
-Write-Log "waiting for process $AppPid"
+function Wait-AppProcesses([int]$TargetPid, [string]$ExePath, [int]$Seconds) {
+  $deadline = (Get-Date).AddSeconds($Seconds)
+  $targetNorm = $ExePath.ToLowerInvariant()
+  $procName = [IO.Path]::GetFileNameWithoutExtension($ExePath)
+  while ((Get-Date) -lt $deadline) {
+    $alive = $false
+    if (Get-Process -Id $TargetPid -ErrorAction SilentlyContinue) {
+      $alive = $true
+    } else {
+      try {
+        foreach ($proc in (Get-Process -Name $procName -ErrorAction SilentlyContinue)) {
+          try {
+            if ($proc.Path -and ($proc.Path.ToLowerInvariant() -eq $targetNorm)) {
+              $alive = $true
+              break
+            }
+          } catch {}
+        }
+      } catch {}
+    }
+    if (-not $alive) { return }
+    Start-Sleep -Milliseconds 200
+  }
+  try {
+    foreach ($proc in (Get-Process -Name $procName -ErrorAction SilentlyContinue)) {
+      try {
+        if ($proc.Id -eq $TargetPid -or ($proc.Path -and ($proc.Path.ToLowerInvariant() -eq $targetNorm))) {
+          Write-Log ("stopping lingering process " + $proc.Id)
+          Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        }
+      } catch {}
+    }
+  } catch {}
+  Start-Sleep -Milliseconds 500
+}
+
+$installDir = (Split-Path -Parent $Exe).TrimEnd('\')
+Write-Log "waiting for process $AppPid (installDir=$installDir)"
 try {
   [IO.File]::WriteAllText(($Log + '.ready'), '1')
 } catch {
   Write-Log ("could not write the ready marker: " + $_.Exception.Message)
 }
 
-while (Get-Process -Id $AppPid -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 200 }
+Wait-AppProcesses $AppPid $Exe 20
+Start-Sleep -Milliseconds 400
 $before = Get-ExeVersion $Exe
-Write-Log ("application exited; version on disk is " + $before)
+$beforeHash = Get-FileSha256 $Exe
+Write-Log ("application exited; version on disk is " + $before + " hash=" + $beforeHash)
+
+# NSIS requires /D= to be the final parameter without quotes, even when the
+# path contains spaces; passing it ensures custom install dirs get updated.
+$silentArgs = "/S /D=" + $installDir
+$interactiveArgs = "/D=" + $installDir
 
 $ErrorActionPreference = 'Stop'
 try {
-  Write-Log "running installer silently"
-  $p = Start-Process -FilePath $Installer -ArgumentList '/S' -Wait -PassThru
-  # Reading ExitCode from an elevated child can itself be denied; an
-  # unreadable code is not a failed install.
-  $code = 0
+  Write-Log ("running installer silently: " + $silentArgs)
+  $p = Start-Process -FilePath $Installer -ArgumentList $silentArgs -Wait -PassThru
+  # Reading ExitCode from an elevated UAC child in Windows PowerShell 5.1 can
+  # return $null (or throw); treat unreadable exit code as unknown instead of
+  # falsely failing ($null -ne 0 is true in PowerShell) into a duplicate run.
+  $code = $null
   try { $code = $p.ExitCode } catch { Write-Log ("could not read the installer exit code: " + $_.Exception.Message) }
-  Write-Log ("installer exit code " + $code)
-  if ($code -ne 0) {
+  Write-Log ("installer exit code: " + $code)
+  if ($null -ne $code -and $code -ne 0) {
     throw ("the installer returned " + $code)
   }
 } catch {
   Write-Log ("silent install failed: " + $_.Exception.Message)
   try {
-    Write-Log "opening the installer interactively"
-    Start-Process -FilePath $Installer -Wait
+    Write-Log ("opening the installer interactively: " + $interactiveArgs)
+    Start-Process -FilePath $Installer -ArgumentList $interactiveArgs -Wait
     Write-Log "interactive installer finished"
   } catch {
     Write-Log ("interactive install failed: " + $_.Exception.Message)
   }
 }
 
+$ErrorActionPreference = 'Continue'
 # The exit code says the installer was started, not that it finished: an
 # elevated copy can still be copying when Start-Process returns. Starting the
 # app before the replacement lands brings the old build back, which then
 # offers the very update that was just installed.
-if ($before -and -not (Wait-Installed $Exe $Version 120)) {
-  Write-Log ("version on disk is still " + (Get-ExeVersion $Exe) + ", wanted " + $Version)
+if (-not (Wait-Installed $Exe $Version $beforeHash 120)) {
+  Write-Log ("version on disk is still " + (Get-ExeVersion $Exe) + " hash=" + (Get-FileSha256 $Exe) + ", wanted " + $Version)
   try {
-    Write-Log "re-running the installer interactively"
-    Start-Process -FilePath $Installer -Wait
+    Write-Log ("re-running the installer interactively: " + $interactiveArgs)
+    Start-Process -FilePath $Installer -ArgumentList $interactiveArgs -Wait
   } catch {
     Write-Log ("interactive re-run failed: " + $_.Exception.Message)
   }
-  if (-not (Wait-Installed $Exe $Version 60)) {
-    Write-Log ("still not installed: " + (Get-ExeVersion $Exe))
+  if (-not (Wait-Installed $Exe $Version $beforeHash 60)) {
+    Write-Log ("still not installed: " + (Get-ExeVersion $Exe) + " hash=" + (Get-FileSha256 $Exe))
   }
 }
 
+Start-Sleep -Milliseconds 300
 Write-Log ("starting $Exe (" + (Get-ExeVersion $Exe) + ")")
 try {
-  Start-Process -FilePath $Exe
+  Start-Process -FilePath $Exe -WorkingDirectory $installDir
 } catch {
   Write-Log ("could not start the application: " + $_.Exception.Message)
 }
+try {
+  Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+} catch {}
 `
 
 // powershell resolves the executable that ships with every supported Windows,

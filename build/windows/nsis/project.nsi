@@ -82,6 +82,24 @@ ShowInstDetails show # This will always show the installation details.
 
 Function .onInit
    !insertmacro wails.checkArchitecture
+   ; Preserve a custom install directory recorded by a previous install unless
+   ; /D= explicitly overrode $INSTDIR on the command line.
+   SetRegView 64
+   !if "${WAILS_INSTALL_SCOPE}" == "user"
+       ReadRegStr $0 HKCU "${UNINST_KEY}" "InstallLocation"
+       ${If} $0 != ""
+           ${If} $INSTDIR == "$LOCALAPPDATA\Programs\${INFO_PRODUCTNAME}"
+               StrCpy $INSTDIR $0
+           ${EndIf}
+       ${EndIf}
+   !else
+       ReadRegStr $0 HKLM "${UNINST_KEY}" "InstallLocation"
+       ${If} $0 != ""
+           ${If} $INSTDIR == "$PROGRAMFILES64\${INFO_COMPANYNAME}\${INFO_PRODUCTNAME}"
+               StrCpy $INSTDIR $0
+           ${EndIf}
+       ${EndIf}
+   !endif
 FunctionEnd
 
 Section
@@ -90,8 +108,34 @@ Section
     !insertmacro wails.webview2runtime
 
     SetOutPath $INSTDIR
-    
+
+    ; Move any previous executable aside before extracting the new binary.
+    ; On Windows, Rename (MoveFileEx) succeeds even if Explorer/Defender still
+    ; holds a brief handle on the old exe, preventing silent /S overwrite skips.
+    Delete "$INSTDIR\${PRODUCT_EXECUTABLE}.old"
+    IfFileExists "$INSTDIR\${PRODUCT_EXECUTABLE}" 0 skip_move_old
+        StrCpy $1 0
+    retry_move_old:
+        ClearErrors
+        Rename "$INSTDIR\${PRODUCT_EXECUTABLE}" "$INSTDIR\${PRODUCT_EXECUTABLE}.old"
+        IfErrors 0 skip_move_old
+        IntOp $1 $1 + 1
+        IntCmp $1 40 skip_move_old 0 skip_move_old
+        Sleep 250
+        Goto retry_move_old
+    skip_move_old:
+
+    ClearErrors
     !insertmacro wails.files
+    IfErrors 0 files_ok
+        IfFileExists "$INSTDIR\${PRODUCT_EXECUTABLE}" restore_done 0
+        IfFileExists "$INSTDIR\${PRODUCT_EXECUTABLE}.old" 0 restore_done
+        Rename "$INSTDIR\${PRODUCT_EXECUTABLE}.old" "$INSTDIR\${PRODUCT_EXECUTABLE}"
+    restore_done:
+        SetErrorLevel 2
+        Abort "Failed to install ${PRODUCT_EXECUTABLE}."
+    files_ok:
+    Delete /REBOOTOK "$INSTDIR\${PRODUCT_EXECUTABLE}.old"
 
     CreateShortcut "$SMPROGRAMS\${INFO_PRODUCTNAME}.lnk" "$INSTDIR\${PRODUCT_EXECUTABLE}"
     CreateShortCut "$DESKTOP\${INFO_PRODUCTNAME}.lnk" "$INSTDIR\${PRODUCT_EXECUTABLE}"
