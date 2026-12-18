@@ -84,8 +84,8 @@ func (s *Store) load() error {
 	return json.Unmarshal(data, &s.entries)
 }
 
-func (s *Store) saveLocked() error {
-	data, err := json.MarshalIndent(s.entries, "", " ")
+func (s *Store) writeLocked(entries []Entry) error {
+	data, err := json.MarshalIndent(entries, "", " ")
 	if err != nil {
 		return err
 	}
@@ -94,6 +94,36 @@ func (s *Store) saveLocked() error {
 		return err
 	}
 	return os.Rename(tmp, s.path)
+}
+
+// trimEntries enforces the MaxEntries ceiling by dropping the oldest
+// non-favorite rows first. Favorites are never silently evicted when the log
+// wraps around.
+func trimEntries(entries []Entry, max int) []Entry {
+	if max <= 0 || len(entries) <= max {
+		return entries
+	}
+	excess := len(entries) - max
+	out := make([]Entry, 0, len(entries)-excess)
+	for _, e := range entries {
+		if excess > 0 && !e.Favorite {
+			excess--
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
+func cloneEntries(in []Entry) []Entry {
+	out := make([]Entry, len(in))
+	for i, e := range in {
+		if e.Services != nil {
+			e.Services = append([]string(nil), e.Services...)
+		}
+		out[i] = e
+	}
+	return out
 }
 
 // Put adds an entry, replacing any earlier one with the same id so a retry
@@ -105,27 +135,32 @@ func (s *Store) Put(e Entry) error {
 	if e.CreatedAt == 0 {
 		e.CreatedAt = time.Now().Unix()
 	}
+	if e.Services != nil {
+		e.Services = append([]string(nil), e.Services...)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	next := cloneEntries(s.entries)
 	idx := -1
-	for i := range s.entries {
-		if s.entries[i].ID == e.ID && e.ID != "" {
+	for i := range next {
+		if next[i].ID == e.ID && e.ID != "" {
 			idx = i
 			break
 		}
 	}
 	if idx >= 0 {
-		e.Favorite = s.entries[idx].Favorite || e.Favorite
-		s.entries[idx] = e
+		e.Favorite = next[idx].Favorite || e.Favorite
+		next[idx] = e
 	} else {
-		s.entries = append(s.entries, e)
-		if len(s.entries) > MaxEntries {
-			drop := len(s.entries) - MaxEntries
-			s.entries = append([]Entry(nil), s.entries[drop:]...)
-		}
+		next = append(next, e)
+		next = trimEntries(next, MaxEntries)
 	}
-	return s.saveLocked()
+	if err := s.writeLocked(next); err != nil {
+		return err
+	}
+	s.entries = next
+	return nil
 }
 
 // List returns the newest first.
@@ -145,6 +180,9 @@ func (s *Store) List(f Filter, limit int) []Entry {
 		}
 		if needle != "" && !matches(e, needle) {
 			continue
+		}
+		if e.Services != nil {
+			e.Services = append([]string(nil), e.Services...)
 		}
 		out = append(out, e)
 	}
@@ -218,14 +256,23 @@ func matches(e Entry, needle string) bool {
 func (s *Store) Star(id string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	idx := -1
 	for i := range s.entries {
-		if s.entries[i].ID != id {
-			continue
+		if s.entries[i].ID == id {
+			idx = i
+			break
 		}
-		s.entries[i].Favorite = !s.entries[i].Favorite
-		return s.entries[i].Favorite, s.saveLocked()
 	}
-	return false, errors.New("记录不存在")
+	if idx < 0 {
+		return false, errors.New("记录不存在")
+	}
+	next := cloneEntries(s.entries)
+	next[idx].Favorite = !next[idx].Favorite
+	if err := s.writeLocked(next); err != nil {
+		return false, err
+	}
+	s.entries = next
+	return s.entries[idx].Favorite, nil
 }
 
 // Favorite is 快捷动作 → 添加到收藏. It stars the newest row holding this text,
@@ -249,20 +296,25 @@ func (s *Store) Favorite(text, translated, detected, targetLang string) (bool, e
 		if s.entries[i].Favorite {
 			return true, nil
 		}
-		s.entries[i].Favorite = true
+		next := cloneEntries(s.entries)
+		next[i].Favorite = true
 		// A row recorded before its answer arrived (streaming, or a provider the
 		// query log dropped) still has an empty translation; the favorite is
 		// only worth keeping with the text on screen.
-		if s.entries[i].Target == "" {
-			s.entries[i].Target = translated
-			if s.entries[i].Detected == "" {
-				s.entries[i].Detected = detected
+		if next[i].Target == "" {
+			next[i].Target = translated
+			if next[i].Detected == "" {
+				next[i].Detected = detected
 			}
-			if s.entries[i].TargetLang == "" {
-				s.entries[i].TargetLang = targetLang
+			if next[i].TargetLang == "" {
+				next[i].TargetLang = targetLang
 			}
 		}
-		return true, s.saveLocked()
+		if err := s.writeLocked(next); err != nil {
+			return false, err
+		}
+		s.entries = next
+		return true, nil
 	}
 
 	e := Entry{
@@ -275,25 +327,32 @@ func (s *Store) Favorite(text, translated, detected, targetLang string) (bool, e
 		Favorite:   true,
 		CreatedAt:  time.Now().Unix(),
 	}
-	s.entries = append(s.entries, e)
-	if len(s.entries) > MaxEntries {
-		drop := len(s.entries) - MaxEntries
-		s.entries = append([]Entry(nil), s.entries[drop:]...)
+	next := append(cloneEntries(s.entries), e)
+	next = trimEntries(next, MaxEntries)
+	if err := s.writeLocked(next); err != nil {
+		return false, err
 	}
-	return true, s.saveLocked()
+	s.entries = next
+	return true, nil
 }
 
 func (s *Store) Delete(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := s.entries[:0]
+	next := make([]Entry, 0, len(s.entries))
 	for _, e := range s.entries {
 		if e.ID != id {
-			out = append(out, e)
+			if e.Services != nil {
+				e.Services = append([]string(nil), e.Services...)
+			}
+			next = append(next, e)
 		}
 	}
-	s.entries = out
-	return s.saveLocked()
+	if err := s.writeLocked(next); err != nil {
+		return err
+	}
+	s.entries = next
+	return nil
 }
 
 // Clear drops rows older than days; days <= 0 clears everything but favorites,
@@ -302,25 +361,32 @@ func (s *Store) Clear(days int) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	before := len(s.entries)
+	next := make([]Entry, 0, len(s.entries))
 	if days <= 0 {
-		out := s.entries[:0]
 		for _, e := range s.entries {
 			if e.Favorite {
-				out = append(out, e)
+				if e.Services != nil {
+					e.Services = append([]string(nil), e.Services...)
+				}
+				next = append(next, e)
 			}
 		}
-		s.entries = out
 	} else {
 		cutoff := time.Now().AddDate(0, 0, -days).Unix()
-		out := s.entries[:0]
 		for _, e := range s.entries {
 			if e.CreatedAt >= cutoff || e.Favorite {
-				out = append(out, e)
+				if e.Services != nil {
+					e.Services = append([]string(nil), e.Services...)
+				}
+				next = append(next, e)
 			}
 		}
-		s.entries = out
 	}
-	return before - len(s.entries), s.saveLocked()
+	if err := s.writeLocked(next); err != nil {
+		return 0, err
+	}
+	s.entries = next
+	return before - len(s.entries), nil
 }
 
 // ClearFavorites drops every starred row. EasyDict's favorites tab clears the
@@ -329,14 +395,20 @@ func (s *Store) ClearFavorites() (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	before := len(s.entries)
-	out := s.entries[:0]
+	next := make([]Entry, 0, len(s.entries))
 	for _, e := range s.entries {
 		if !e.Favorite {
-			out = append(out, e)
+			if e.Services != nil {
+				e.Services = append([]string(nil), e.Services...)
+			}
+			next = append(next, e)
 		}
 	}
-	s.entries = out
-	return before - len(s.entries), s.saveLocked()
+	if err := s.writeLocked(next); err != nil {
+		return 0, err
+	}
+	s.entries = next
+	return before - len(s.entries), nil
 }
 
 // Export renders the filtered log. Markdown reads like a notes page, JSON keeps
@@ -389,6 +461,14 @@ func exportCSV(entries []Entry) string {
 }
 
 func csvCell(s string) string {
+	// Neutralize spreadsheet formula injection (Excel/Sheets/Calc interpret
+	// cells starting with =, +, -, @, tab, or CR as formulas/commands).
+	if len(s) > 0 {
+		switch s[0] {
+		case '=', '+', '-', '@', '\t', '\r':
+			s = "'" + s
+		}
+	}
 	if !strings.ContainsAny(s, ",\"\n\r") {
 		return s
 	}

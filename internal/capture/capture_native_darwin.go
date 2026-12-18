@@ -150,11 +150,14 @@ func captureFast() ([]Frame, error) {
 }
 
 func copyCFData(data C.CFDataRef) []byte {
-	size := C.td_data_length(data)
-	if size == 0 {
+	if data == 0 {
 		return nil
 	}
 	defer C.td_data_release(data)
+	size := C.td_data_length(data)
+	if size <= 0 {
+		return nil
+	}
 	return C.GoBytes(C.td_data_bytes(data), C.int(size))
 }
 

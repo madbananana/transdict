@@ -113,7 +113,7 @@ func Conflicts(cfg settings.Config) []string {
 	for _, slot := range []string{settings.SlotInput, settings.SlotSelection, settings.SlotToggleSelect,
 		settings.SlotCapture, settings.SlotSilentOCR, settings.SlotOCRShot, settings.SlotOCRClipboard,
 		settings.SlotOCRWindow, settings.SlotClipboard, settings.SlotReplace,
-		settings.SlotPolish, settings.SlotSettings} {
+		settings.SlotPolish, settings.SlotODict, settings.SlotSettings} {
 		for _, accel := range cfg.Accel(slot) {
 			accel = strings.ToLower(strings.TrimSpace(accel))
 			if accel == "" {

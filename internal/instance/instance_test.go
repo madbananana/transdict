@@ -2,8 +2,11 @@ package instance
 
 import (
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -86,6 +89,62 @@ func TestEmptyCommandDefaultsToMain(t *testing.T) {
 	}
 	if got := <-lock.Commands(); got != "main" {
 		t.Errorf("空命令解析为 %q, 期望 main", got)
+	}
+}
+
+func TestAcquireHardensSocketPermissionsAndCapsCommandRead(t *testing.T) {
+	dir := tempDir(t)
+	lock, err := acquire(dir)
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	defer lock.Close()
+
+	if runtime.GOOS != "windows" {
+		st, err := os.Stat(filepath.Join(dir, sockName))
+		if err != nil {
+			t.Fatalf("stat sock: %v", err)
+		}
+		if st.Mode().Perm() != 0o600 {
+			t.Errorf("socket perms = %o, want 0600", st.Mode().Perm())
+		}
+		dirSt, err := os.Stat(dir)
+		if err != nil {
+			t.Fatalf("stat dir: %v", err)
+		}
+		if dirSt.Mode().Perm() != 0o700 {
+			t.Errorf("dir perms = %o, want 0700", dirSt.Mode().Perm())
+		}
+	}
+
+	// Send an oversized payload without newline; server must cap the read
+	// cleanly and still remain responsive for subsequent legitimate wakeups.
+	conn, err := net.DialTimeout("unix", filepath.Join(dir, sockName), time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	_, _ = conn.Write([]byte(strings.Repeat("a", maxCommandBytes*4)))
+	_ = conn.Close()
+
+	select {
+	case got := <-lock.Commands():
+		if len(got) > maxCommandBytes {
+			t.Errorf("command length = %d, exceeds cap %d", len(got), maxCommandBytes)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("oversized command did not complete")
+	}
+
+	if err := notify(dir, "settings"); err != nil {
+		t.Fatalf("notify after oversized payload failed: %v", err)
+	}
+	select {
+	case got := <-lock.Commands():
+		if got != "settings" {
+			t.Errorf("got %q, want settings", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("follow-up notify did not arrive")
 	}
 }
 

@@ -171,6 +171,7 @@ func appInImage(mount, target string) (string, error) {
 // deletes the backup; a failed swap puts the old bundle back.
 func startReplacer(target, staged string) error {
 	script := fmt.Sprintf(`#!/bin/sh
+trap 'rm -f "$0"' EXIT
 while kill -0 %d 2>/dev/null; do sleep 0.2; done
 target="$1"
 staged="$2"
@@ -185,13 +186,29 @@ else
   mv "$old" "$target"
 fi
 `, os.Getpid())
-	scriptPath := filepath.Join(os.TempDir(), fmt.Sprintf("transdict-update-%d.sh", os.Getpid()))
-	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+	scriptFile, err := os.CreateTemp("", "transdict-update-*.sh")
+	if err != nil {
+		return err
+	}
+	scriptPath := scriptFile.Name()
+	if err := scriptFile.Chmod(0o700); err != nil {
+		_ = scriptFile.Close()
+		_ = os.Remove(scriptPath)
+		return err
+	}
+	if _, err := scriptFile.WriteString(script); err != nil {
+		_ = scriptFile.Close()
+		_ = os.Remove(scriptPath)
+		return err
+	}
+	if err := scriptFile.Close(); err != nil {
+		_ = os.Remove(scriptPath)
 		return err
 	}
 	cmd := exec.Command("/bin/sh", scriptPath, target, staged)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
+		_ = os.Remove(scriptPath)
 		return err
 	}
 	return cmd.Process.Release()

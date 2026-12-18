@@ -6,16 +6,22 @@ package selection
 #cgo CFLAGS: -x objective-c
 #cgo LDFLAGS: -framework CoreGraphics -framework CoreFoundation
 #include <stdlib.h>
+#include <stdatomic.h>
+#include <pthread.h>
+#include <os/lock.h>
+#include <dispatch/dispatch.h>
 #include <CoreGraphics/CoreGraphics.h>
 
 void guiSelectMouse(int kind, double x, double y, int clicks, unsigned long long flags);
 void guiSelectDragged(void);
 void guiSelectKey(int keyCode, unsigned long long flags, int repeat);
 
+static os_unfair_lock guiSelectTapLock = OS_UNFAIR_LOCK_INIT;
 static CFMachPortRef guiSelectTap = NULL;
-// guiSelectTapWanted is the watcher's intent, kept apart so a tap that timed out
-// is re-enabled only while 自动划词 is still on.
-static int guiSelectTapWanted = 0;
+static int guiSelectTapAttached = 0;
+// guiSelectTapWanted is the watcher's intent, kept atomic so the tap callback
+// on the main run loop never races start/stop calls from Go goroutines.
+static _Atomic int guiSelectTapWanted = 0;
 
 // guiSelectTapCallback listens without consuming: the drag still selects text in
 // the application it was aimed at. A listen-only tap is the point — EasyDict
@@ -23,8 +29,13 @@ static int guiSelectTapWanted = 0;
 // afterwards, which is why nothing here synthesizes a copy.
 static CGEventRef guiSelectTapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *info) {
 	if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
-		if (guiSelectTap != NULL && guiSelectTapWanted) {
-			CGEventTapEnable(guiSelectTap, true);
+		if (atomic_load(&guiSelectTapWanted)) {
+			os_unfair_lock_lock(&guiSelectTapLock);
+			CFMachPortRef tap = guiSelectTap;
+			os_unfair_lock_unlock(&guiSelectTapLock);
+			if (tap != NULL) {
+				CGEventTapEnable(tap, true);
+			}
 		}
 		return event;
 	}
@@ -51,32 +62,77 @@ static CGEventRef guiSelectTapCallback(CGEventTapProxy proxy, CGEventType type, 
 	return event;
 }
 
+static void guiApplySelectTapState(CFMachPortRef tap, int needAttach) {
+	if (tap == NULL) {
+		return;
+	}
+	if (needAttach) {
+		CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0);
+		if (src != NULL) {
+			CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopCommonModes);
+			CFRelease(src);
+		}
+	}
+	CGEventTapEnable(tap, atomic_load(&guiSelectTapWanted) != 0);
+}
+
 // guiStartSelectTap begins watching the pointer for selection gestures. A NULL
 // port means 辅助功能 is not granted; the caller falls back to polling.
 static int guiStartSelectTap(void) {
+	os_unfair_lock_lock(&guiSelectTapLock);
+	int needAttach = 0;
 	if (guiSelectTap == NULL) {
 		CGEventMask mask = CGEventMaskBit(kCGEventLeftMouseDown) | CGEventMaskBit(kCGEventLeftMouseUp) |
 		                   CGEventMaskBit(kCGEventLeftMouseDragged) | CGEventMaskBit(kCGEventKeyDown);
 		guiSelectTap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap,
 		                                kCGEventTapOptionListenOnly, mask, guiSelectTapCallback, NULL);
 		if (guiSelectTap == NULL) {
+			os_unfair_lock_unlock(&guiSelectTapLock);
 			return 0;
 		}
-		CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, guiSelectTap, 0);
-		CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopCommonModes);
-		CFRelease(src);
 	}
-	guiSelectTapWanted = 1;
-	CGEventTapEnable(guiSelectTap, true);
+	if (!guiSelectTapAttached) {
+		guiSelectTapAttached = 1;
+		needAttach = 1;
+	}
+	CFMachPortRef tap = guiSelectTap;
+	CFRetain(tap);
+	atomic_store(&guiSelectTapWanted, 1);
+	os_unfair_lock_unlock(&guiSelectTapLock);
+
+	if (pthread_main_np()) {
+		guiApplySelectTapState(tap, needAttach);
+		CFRelease(tap);
+	} else {
+		dispatch_async(dispatch_get_main_queue(), ^{
+			guiApplySelectTapState(tap, needAttach);
+			CFRelease(tap);
+		});
+	}
 	return 1;
 }
 
 // guiStopSelectTap keeps the port and stops listening, so 自动划词 off costs no
 // callbacks at all.
 static void guiStopSelectTap(void) {
-	guiSelectTapWanted = 0;
-	if (guiSelectTap != NULL) {
-		CGEventTapEnable(guiSelectTap, false);
+	atomic_store(&guiSelectTapWanted, 0);
+	os_unfair_lock_lock(&guiSelectTapLock);
+	CFMachPortRef tap = guiSelectTap;
+	if (tap != NULL) {
+		CFRetain(tap);
+	}
+	os_unfair_lock_unlock(&guiSelectTapLock);
+	if (tap == NULL) {
+		return;
+	}
+	if (pthread_main_np()) {
+		guiApplySelectTapState(tap, 0);
+		CFRelease(tap);
+	} else {
+		dispatch_async(dispatch_get_main_queue(), ^{
+			guiApplySelectTapState(tap, 0);
+			CFRelease(tap);
+		});
 	}
 }
 */
@@ -169,11 +225,9 @@ func guiSelectKey(keyCode C.int, flags C.ulonglong, repeat C.int) {
 	if !isSelectAll(int(keyCode), uint64(flags)) {
 		return
 	}
-	// ⌘A on a page selects the reading text, not what the user wrote; EasyDict
-	// only takes it as 取词 where the focused element accepts typing.
-	if !FocusedElementEditable() {
-		return
-	}
+	// Do not invoke synchronous AX IPC (FocusedElementEditable) on the event tap
+	// thread: a slow frontmost app would stall the tap and cause macOS to
+	// disable it. pointerWatch.fire checks FocusedElementEditable asynchronously.
 	if w := selectTapSinkGet(); w != nil {
 		w.fire(selectAll)
 	}

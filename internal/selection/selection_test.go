@@ -25,18 +25,19 @@ func (f *fakePasteboard) Write(text string) bool {
 func withHooks(t *testing.T, native func() (string, bool), cp func() error, count func() int64) {
 	t.Helper()
 	originalNative, originalCopy, originalCount, originalWait := readNative, postCopy, countChanges, waitFunc
-	originalMenu, originalForce, originalKind := pressCopyMenu, forceCopy, forceKind
-	originalScript, originalPrefer := readScript, preferScript
+	originalMenu := pressCopyMenu
+	originalForce, originalKind, originalPrefer := readConfig()
+	originalScript := readScript
 	readNative, postCopy, countChanges = native, cp, count
 	pressCopyMenu = func() error { return ErrUnsupported }
 	readScript = func() (string, bool) { return "", false }
-	forceCopy, forceKind = true, "shortcut"
-	preferScript = true
+	Configure(true, "shortcut", true)
 	waitFunc = func(time.Duration) {}
 	t.Cleanup(func() {
 		readNative, postCopy, countChanges, waitFunc = originalNative, originalCopy, originalCount, originalWait
-		pressCopyMenu, forceCopy, forceKind = originalMenu, originalForce, originalKind
-		readScript, preferScript = originalScript, originalPrefer
+		pressCopyMenu = originalMenu
+		readScript = originalScript
+		Configure(originalForce, originalKind, originalPrefer)
 	})
 }
 
@@ -112,7 +113,7 @@ func TestGrabSkipsTheBrowserScriptWhenPreferenceIsOff(t *testing.T) {
 		func() error { pb.text = "copied words"; count = 2; return nil },
 		func() int64 { return count })
 	readScript = func() (string, bool) { return "page words", true }
-	preferScript = false
+	Configure(true, "shortcut", false)
 
 	text, err := Grab(pb)
 	if err != nil || text != "copied words" {
@@ -163,7 +164,7 @@ func TestGrabPrefersTheCopyMenuCommand(t *testing.T) {
 		func() (string, bool) { return "", false },
 		func() error { t.Fatal("chord must not run when the menu answered"); return nil },
 		func() int64 { return count })
-	forceKind = "menu"
+	Configure(true, "menu", true)
 	pressCopyMenu = func() error { pb.text = "menu answer"; count = 2; return nil }
 
 	text, err := Grab(pb)
@@ -182,7 +183,7 @@ func TestGrabFallsBackToTheChordWhenTheMenuCannotAnswer(t *testing.T) {
 		func() (string, bool) { return "", false },
 		func() error { pb.text = "chord answer"; count = 2; return nil },
 		func() int64 { return count })
-	forceKind = "menu"
+	Configure(true, "menu", true)
 	pressCopyMenu = func() error { return errors.New("no Copy item") }
 
 	text, err := Grab(pb)
@@ -198,7 +199,7 @@ func TestGrabDeclinesWithoutForceCopy(t *testing.T) {
 		func() (string, bool) { return "", false },
 		func() error { t.Fatal("must not synthesize a copy"); return nil },
 		func() int64 { return 1 })
-	forceCopy = false
+	Configure(false, "shortcut", true)
 
 	if _, err := Grab(&fakePasteboard{}); !errors.Is(err, ErrNoAccess) {
 		t.Fatalf("err = %v, want ErrNoAccess", err)
@@ -273,13 +274,15 @@ func (r *reports) all() []string {
 func withPoll(t *testing.T, sel func() (string, bool), canPoll bool, isSelf func() bool) {
 	t.Helper()
 	originalNative, originalPollable, originalSelf := readNative, pollable, ownForeground
-	originalScript, originalPrefer := readScript, preferScript
+	originalScript := readScript
+	originalForce, originalKind, originalPrefer := readConfig()
 	readNative, pollable, ownForeground = sel, canPoll, isSelf
 	readScript = func() (string, bool) { return "", false }
-	preferScript = true
+	Configure(originalForce, originalKind, true)
 	t.Cleanup(func() {
 		readNative, pollable, ownForeground = originalNative, originalPollable, originalSelf
-		readScript, preferScript = originalScript, originalPrefer
+		readScript = originalScript
+		Configure(originalForce, originalKind, originalPrefer)
 	})
 }
 
@@ -306,7 +309,7 @@ func watchInBackground(t *testing.T, out *reports) {
 func TestWatchSkipsTheBrowserScriptWhenPreferenceIsOff(t *testing.T) {
 	withPoll(t, func() (string, bool) { return "", false }, true, func() bool { return false })
 	readScript = func() (string, bool) { return "page words", true }
-	preferScript = false
+	Configure(true, "menu", false)
 
 	out := &reports{}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)

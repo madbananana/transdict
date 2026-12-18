@@ -178,6 +178,11 @@ func (w *pointerWatch) fire(g selectGesture) {
 		if stale || ownForeground() {
 			return
 		}
+		// ⌘A on a web page selects reading text, not editable input; check
+		// editability here (off the CGEventTap thread) before reading.
+		if g == selectAll && !focusedEditable() {
+			return
+		}
 		source := FrontmostBundleID()
 		text, ok := w.read(gen)
 		if !ok {
@@ -215,7 +220,8 @@ func (w *pointerWatch) read(gen uint64) (string, bool) {
 	if text, ok := readNative(); ok {
 		return strings.TrimSpace(text), true
 	}
-	if preferScript {
+	_, _, prefer := readConfig()
+	if prefer {
 		if text, ok := readScript(); ok {
 			return strings.TrimSpace(text), true
 		}

@@ -415,3 +415,109 @@ func TestFavoriteAddsOnceAndPrefersTheNewestRow(t *testing.T) {
 		t.Errorf("应收藏已有行 q1 并补上译文, 实际 %+v", starred)
 	}
 }
+
+func TestTrimEntriesPreservesFavorites(t *testing.T) {
+	entries := []Entry{
+		{ID: "fav-old", Source: "keep-me", Favorite: true, CreatedAt: 1},
+		{ID: "plain-1", Source: "drop-1", Favorite: false, CreatedAt: 2},
+		{ID: "plain-2", Source: "drop-2", Favorite: false, CreatedAt: 3},
+		{ID: "fav-mid", Source: "keep-mid", Favorite: true, CreatedAt: 4},
+		{ID: "plain-3", Source: "keep-3", Favorite: false, CreatedAt: 5},
+	}
+	got := trimEntries(entries, 3)
+	if len(got) != 3 {
+		t.Fatalf("len = %d, want 3: %+v", len(got), got)
+	}
+	ids := []string{got[0].ID, got[1].ID, got[2].ID}
+	want := []string{"fav-old", "fav-mid", "plain-3"}
+	for i := range want {
+		if ids[i] != want[i] {
+			t.Errorf("got[%d] = %q, want %q (all=%v)", i, ids[i], want[i], ids)
+		}
+	}
+
+	// Even when all entries are favorites, none may be silently dropped.
+	allFavs := []Entry{
+		{ID: "f1", Source: "a", Favorite: true},
+		{ID: "f2", Source: "b", Favorite: true},
+		{ID: "f3", Source: "c", Favorite: true},
+	}
+	if kept := trimEntries(allFavs, 2); len(kept) != 3 {
+		t.Errorf("all favorites trimmed to %d, want 3", len(kept))
+	}
+}
+
+func TestMutationsRollBackOnDiskError(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "history.json")
+	s := &Store{path: path}
+	if err := s.Put(Entry{ID: "e1", Source: "hello", Target: "你好", CreatedAt: 100}); err != nil {
+		t.Fatalf("seed Put: %v", err)
+	}
+	// Block atomic tmp write by placing a directory at history.json.tmp.
+	if err := os.Mkdir(path+".tmp", 0o700); err != nil {
+		t.Fatalf("mkdir tmp blocker: %v", err)
+	}
+
+	if err := s.Put(Entry{ID: "e2", Source: "world"}); err == nil {
+		t.Fatal("Put should fail when disk write fails")
+	}
+	if _, err := s.Star("e1"); err == nil {
+		t.Fatal("Star should fail when disk write fails")
+	}
+	if _, err := s.Favorite("hello", "你好", "en", "zh-CN"); err == nil {
+		t.Fatal("Favorite should fail when disk write fails")
+	}
+	if err := s.Delete("e1"); err == nil {
+		t.Fatal("Delete should fail when disk write fails")
+	}
+	if _, err := s.Clear(0); err == nil {
+		t.Fatal("Clear should fail when disk write fails")
+	}
+	if _, err := s.ClearFavorites(); err == nil {
+		t.Fatal("ClearFavorites should fail when disk write fails")
+	}
+
+	got := s.List(Filter{}, 0)
+	if len(got) != 1 || got[0].ID != "e1" || got[0].Favorite {
+		t.Errorf("store mutated despite failed writes: %+v", got)
+	}
+}
+
+func TestExportCSVNeutralizesFormulaInjection(t *testing.T) {
+	s := newTestStore(t)
+	now := time.Now()
+	payloads := []struct {
+		id     string
+		source string
+		target string
+	}{
+		{"1", "=CMD|' /C calc'!A0", "+1+1"},
+		{"2", "-2+3", "@SUM(1+1)"},
+		{"3", "\t=1+1", "\r=1+1"},
+	}
+	for i, p := range payloads {
+		e := Entry{ID: p.id, Source: p.source, Target: p.target, CreatedAt: now.Unix() + int64(i)}
+		if err := s.Put(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	csvText := s.Export(Filter{}, FormatCSV)
+	r := csv.NewReader(strings.NewReader(strings.TrimPrefix(csvText, "\ufeff")))
+	records, err := r.ReadAll()
+	if err != nil {
+		t.Fatalf("csv parse: %v\n%s", err, csvText)
+	}
+	if len(records) != 4 {
+		t.Fatalf("rows = %d, want 4", len(records))
+	}
+	for _, row := range records[1:] {
+		for _, col := range []int{1, 2} {
+			val := row[col]
+			if !strings.HasPrefix(val, "'") {
+				t.Errorf("formula cell %q was not neutralized with leading apostrophe", val)
+			}
+		}
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 
@@ -20,6 +21,7 @@ type watcher = func(Config)
 // plaintext with 0600 because the OS account is the trust boundary; a
 // keychain would not survive the ad-hoc signing every local build uses.
 type Store struct {
+	watchMu  sync.Mutex
 	mu       sync.Mutex
 	path     string
 	cfg      Config
@@ -47,7 +49,7 @@ func NewStoreAt(path string) (*Store, error) {
 func (s *Store) load() error {
 	data, err := os.ReadFile(s.path)
 	if errors.Is(err, os.ErrNotExist) {
-		return s.saveLocked()
+		return s.writeLocked(s.cfg)
 	}
 	if err != nil {
 		return err
@@ -56,7 +58,7 @@ func (s *Store) load() error {
 	if err != nil {
 		return err
 	}
-	s.cfg = cfg
+	s.cfg = cloneConfig(cfg)
 
 	// parse hands back the new services and the stamp that remembers them; the
 	// file has to carry both, or every launch would repeat the offer. A failed
@@ -67,7 +69,7 @@ func (s *Store) load() error {
 	}
 	_ = json.Unmarshal(data, &stored)
 	if stored.Seed != cfg.Seed || stored.ShortcutSeed != cfg.ShortcutSeed {
-		return s.saveLocked()
+		return s.writeLocked(s.cfg)
 	}
 	return nil
 }
@@ -439,20 +441,28 @@ func (s *Store) Watch(fn watcher) {
 }
 
 func (s *Store) Update(fn func(*Config)) (Config, error) {
+	s.watchMu.Lock()
+	defer s.watchMu.Unlock()
+
 	s.mu.Lock()
-	cfg := s.clone(s.cfg)
-	fn(&cfg)
-	s.cfg = cfg
-	err := s.saveLocked()
+	next := s.clone(s.cfg)
+	fn(&next)
+	next = s.clone(next)
+	err := s.writeLocked(next)
+	if err != nil {
+		cur := s.clone(s.cfg)
+		s.mu.Unlock()
+		return cur, err
+	}
+	s.cfg = next
 	watchers := append([]watcher(nil), s.watchers...)
+	out := s.clone(next)
 	s.mu.Unlock()
 
-	if err == nil {
-		for _, w := range watchers {
-			w(cfg)
-		}
+	for _, w := range watchers {
+		w(s.clone(next))
 	}
-	return cfg, err
+	return out, nil
 }
 
 // Import replaces the settings with the contents of a file the user chose, and
@@ -481,6 +491,9 @@ func (s *Store) Import(data []byte) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	if err := ValidateAndNormalize(&cfg); err != nil {
+		return Config{}, err
+	}
 	return s.Update(func(c *Config) { *c = cfg })
 }
 
@@ -498,8 +511,8 @@ func configKeys() map[string]bool {
 	return out
 }
 
-func (s *Store) saveLocked() error {
-	data, err := json.MarshalIndent(s.cfg, "", "  ")
+func (s *Store) writeLocked(cfg Config) error {
+	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -511,13 +524,21 @@ func (s *Store) saveLocked() error {
 }
 
 func (s *Store) clone(c Config) Config {
+	return cloneConfig(c)
+}
+
+func cloneConfig(c Config) Config {
 	out := c
 	out.OCR = cloneProviders(c.OCR)
 	out.Translate = cloneProviders(c.Translate)
 	out.Dict = cloneProviders(c.Dict)
 	out.TTS = cloneProviders(c.TTS)
 	out.Shortcuts = cloneLists(c.Shortcuts)
+	out.AppShortcuts = maps.Clone(c.AppShortcuts)
 	out.Selections = cloneLists(c.Selections)
+	out.Blocklist = slices.Clone(c.Blocklist)
+	out.AnkiMappings = slices.Clone(c.AnkiMappings)
+	out.WindowConfig = maps.Clone(c.WindowConfig)
 	return out
 }
 

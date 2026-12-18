@@ -57,23 +57,64 @@ func ChooseAsset(rel *Release, goos, goarch string) *Asset {
 }
 
 // archFits mirrors the architecture the filename advertises. A name that says
-// nothing about it is accepted, which is how the universal macOS image and a
-// distribution-independent .deb are published.
+// nothing about it — or explicitly marks itself universal (or carries both
+// arm64 and amd64) — is accepted on every matching architecture.
 func archFits(name, goarch string) bool {
-	stated := ""
-	switch {
-	case strings.Contains(name, "amd64"), strings.Contains(name, "x86_64"), strings.Contains(name, "x64"):
-		stated = "amd64"
-	case strings.Contains(name, "arm64"), strings.Contains(name, "aarch64"):
-		stated = "arm64"
+	lower := strings.ToLower(name)
+	if strings.Contains(lower, "universal") {
+		return true
 	}
-	return stated == "" || stated == goarch
+	hasAMD64 := strings.Contains(lower, "amd64") || strings.Contains(lower, "x86_64") || strings.Contains(lower, "x64")
+	hasARM64 := strings.Contains(lower, "arm64") || strings.Contains(lower, "aarch64")
+	if !hasAMD64 && !hasARM64 {
+		return true
+	}
+	if hasAMD64 && hasARM64 {
+		return goarch == "amd64" || goarch == "arm64"
+	}
+	if hasAMD64 {
+		return goarch == "amd64"
+	}
+	return goarch == "arm64"
+}
+
+const checksumsBodyLimit = 256 << 10
+
+func isChecksumsAsset(name string) bool {
+	lower := strings.ToLower(filepath.Base(strings.TrimSpace(name)))
+	return lower == "sha256sums.txt" || lower == "sha256sums" || lower == "checksums.txt"
+}
+
+// DownloadVerified resolves a sibling SHA256SUMS.txt URL from rel if asset has
+// neither an inline Digest nor ChecksumsURL, then downloads and verifies asset.
+func DownloadVerified(ctx context.Context, rel *Release, asset Asset, path string, progress func(done, total int64)) error {
+	if asset.Digest == "" && asset.ChecksumsURL == "" && rel != nil {
+		for _, candidate := range rel.Assets {
+			if isChecksumsAsset(candidate.Name) && candidate.URL != "" {
+				asset.ChecksumsURL = candidate.URL
+				break
+			}
+		}
+	}
+	return Download(ctx, asset, path, progress)
 }
 
 // Download fetches an asset to path. The progress callback is called while the
 // bytes arrive, at most a few times a second; total is the release's advertised
 // size when the server does not send a length.
 func Download(ctx context.Context, asset Asset, path string, progress func(done, total int64)) error {
+	if err := validateUpdateURL(asset.URL); err != nil {
+		return fmt.Errorf("更新包地址无效：%w", err)
+	}
+	expectedDigest := strings.TrimSpace(asset.Digest)
+	if expectedDigest == "" && strings.TrimSpace(asset.ChecksumsURL) != "" {
+		resolved, err := fetchAssetChecksum(ctx, asset.ChecksumsURL, asset.Name)
+		if err != nil {
+			return fmt.Errorf("获取校验文件失败：%w", err)
+		}
+		expectedDigest = resolved
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, asset.URL, nil)
 	if err != nil {
 		return fmt.Errorf("更新包地址无效：%w", err)
@@ -82,7 +123,7 @@ func Download(ctx context.Context, asset Asset, path string, progress func(done,
 	// No client timeout: the context bounds the whole download, and a slow
 	// connection in a home network is still a working one. The shared transport
 	// keeps the proxy settings.
-	client := &http.Client{}
+	client := &http.Client{CheckRedirect: checkRedirectURL}
 	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("下载更新失败：%w", err)
@@ -116,7 +157,7 @@ func Download(ctx context.Context, asset Asset, path string, progress func(done,
 		os.Remove(path)
 		return fmt.Errorf("更新包大小不正确：收到 %d 字节，应为 %d", writer.done, asset.Size)
 	}
-	if err := verifyDigest(asset.Digest, sum); err != nil {
+	if err := verifyDigest(expectedDigest, sum); err != nil {
 		os.Remove(path)
 		return err
 	}
@@ -126,9 +167,10 @@ func Download(ctx context.Context, asset Asset, path string, progress func(done,
 	return nil
 }
 
-// verifyDigest compares the download against GitHub's sha256:… entry. A source
-// without a digest is trusted on size alone, which is what a custom flat
-// manifest has always offered.
+// verifyDigest compares the download against a sha256:<hex> entry. An empty
+// digest skips verification only when neither the manifest nor a sibling
+// SHA256SUMS.txt supplied one; any non-empty malformed or unsupported digest
+// fails closed.
 func verifyDigest(digest string, sum hash.Hash) error {
 	want := strings.TrimSpace(digest)
 	if want == "" {
@@ -136,13 +178,80 @@ func verifyDigest(digest string, sum hash.Hash) error {
 	}
 	algorithm, value, ok := strings.Cut(want, ":")
 	if !ok || !strings.EqualFold(algorithm, "sha256") {
-		return nil
+		return fmt.Errorf("更新包校验失败：SHA-256 不匹配")
+	}
+	value = strings.TrimSpace(value)
+	if len(value) != sha256.Size*2 {
+		return fmt.Errorf("更新包校验失败：SHA-256 不匹配")
+	}
+	if _, err := hex.DecodeString(value); err != nil {
+		return fmt.Errorf("更新包校验失败：SHA-256 不匹配")
 	}
 	got := hex.EncodeToString(sum.Sum(nil))
-	if !strings.EqualFold(got, strings.TrimSpace(value)) {
+	if !strings.EqualFold(got, value) {
 		return fmt.Errorf("更新包校验失败：SHA-256 不匹配")
 	}
 	return nil
+}
+
+func fetchAssetChecksum(ctx context.Context, sumsURL, assetName string) (string, error) {
+	if err := validateUpdateURL(sumsURL); err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sumsURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "transdict-updater")
+	client := &http.Client{Timeout: checkTimeout, CheckRedirect: checkRedirectURL}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("校验文件返回 %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, checksumsBodyLimit))
+	if err != nil {
+		return "", err
+	}
+	digest, ok := parseSHA256Sums(string(body), assetName)
+	if !ok {
+		return "", fmt.Errorf("SHA256SUMS.txt 中未找到 %s 的校验值", filepath.Base(assetName))
+	}
+	return "sha256:" + digest, nil
+}
+
+// parseSHA256Sums extracts the SHA-256 hex digest for assetName from standard
+// sha256sum output ("<64-hex>  <filename>" or "<64-hex> *<filename>").
+func parseSHA256Sums(content, assetName string) (string, bool) {
+	want := filepath.Base(strings.TrimSpace(assetName))
+	if want == "" {
+		return "", false
+	}
+	for _, line := range strings.Split(content, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		digest := strings.TrimSpace(fields[0])
+		if len(digest) != sha256.Size*2 {
+			continue
+		}
+		if _, err := hex.DecodeString(digest); err != nil {
+			continue
+		}
+		file := strings.TrimPrefix(strings.TrimSpace(fields[1]), "*")
+		if filepath.Base(file) == want {
+			return strings.ToLower(digest), true
+		}
+	}
+	return "", false
 }
 
 // progressWriter reports through a callback and throttles it so a fast link

@@ -96,3 +96,16 @@ func TestConflictsNamesBothSlots(t *testing.T) {
 		}
 	}
 }
+
+func TestConflictsIncludesODictSlot(t *testing.T) {
+	cfg := settings.Default()
+	cfg.Shortcuts[settings.SlotODict] = []string{"alt+a"}
+
+	problems := Conflicts(cfg)
+	if len(problems) != 1 {
+		t.Fatalf("Conflicts = %v, want one collision with odict", problems)
+	}
+	if !strings.Contains(problems[0], settings.SlotODict) {
+		t.Errorf("problem %q should name %q", problems[0], settings.SlotODict)
+	}
+}

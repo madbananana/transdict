@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -36,9 +37,10 @@ var menuTimeout = 700 * time.Millisecond
 
 // forceCopy, forceKind and preferScript are 启用强制取词, 强制取词类型 and
 // 优先使用 AppleScript API, installed by the app from the settings store. They
-// are package variables for the same reason as the hooks below: the
-// orchestration has to be testable without a window server.
+// are guarded by cfgMu because Configure runs from settings watchers while
+// Grab, Watch and pointerWatch read them from background goroutines.
 var (
+	cfgMu        sync.RWMutex
 	forceCopy    = true
 	forceKind    = "menu"
 	preferScript = true
@@ -48,9 +50,18 @@ var (
 // kind is "menu" (the app's own Copy command) or "shortcut" (the synthesized
 // chord).
 func Configure(force bool, kind string, preferAppleScript bool) {
+	cfgMu.Lock()
 	forceCopy = force
 	forceKind = kind
 	preferScript = preferAppleScript
+	cfgMu.Unlock()
+}
+
+func readConfig() (force bool, kind string, prefer bool) {
+	cfgMu.RLock()
+	force, kind, prefer = forceCopy, forceKind, preferScript
+	cfgMu.RUnlock()
+	return force, kind, prefer
 }
 
 // Pasteboard is the caller's view of the system clipboard. Selection stays free
@@ -64,14 +75,15 @@ type Pasteboard interface {
 // Hooks are variables so the orchestration below is testable without a window
 // server, a foreground application or a real pasteboard.
 var (
-	readNative    = SelectedText
-	readScript    = BrowserSelectedText
-	postCopy      = Copy
-	pressCopyMenu = CopyMenu
-	countChanges  = ChangeCount
-	ownForeground = FrontmostIsSelf
-	pollable      = Pollable
-	waitFunc      = func(d time.Duration) { time.Sleep(d) }
+	readNative      = SelectedText
+	readScript      = BrowserSelectedText
+	postCopy        = Copy
+	pressCopyMenu   = CopyMenu
+	countChanges    = ChangeCount
+	ownForeground   = FrontmostIsSelf
+	focusedEditable = FocusedElementEditable
+	pollable        = Pollable
+	waitFunc        = func(d time.Duration) { time.Sleep(d) }
 )
 
 // Grab returns the highlighted text. The accessibility read comes first because
@@ -93,7 +105,8 @@ func Grab(pb Pasteboard) (string, error) {
 	// no Automation permission, or JavaScript from Apple Events is switched off)
 	// and the copy routes take over. 优先使用 AppleScript API switches the route
 	// off entirely; the copy routes then answer as they always did.
-	if preferScript {
+	force, kind, prefer := readConfig()
+	if prefer {
 		if text, ok := readScript(); ok {
 			text = strings.TrimSpace(text)
 			if text == "" {
@@ -105,7 +118,7 @@ func Grab(pb Pasteboard) (string, error) {
 	if pb == nil {
 		return "", ErrUnsupported
 	}
-	if !forceCopy {
+	if !force {
 		return "", ErrNoAccess
 	}
 
@@ -113,7 +126,7 @@ func Grab(pb Pasteboard) (string, error) {
 	before := countChanges()
 
 	text := ""
-	if forceKind == "menu" {
+	if kind == "menu" {
 		if err := pressCopyMenu(); err == nil {
 			text = awaitPasteboard(pb, original, before, menuTimeout)
 		}
@@ -225,7 +238,8 @@ func Watch(ctx context.Context, interval time.Duration, report func(string)) err
 				continue
 			}
 			text, ok := readNative()
-			if !ok && preferScript {
+			_, _, prefer := readConfig()
+			if !ok && prefer {
 				// Safari never answers the accessibility read; its page scripts
 				// can, and that is the only way 自动划词 works there.
 				text, ok = readScript()

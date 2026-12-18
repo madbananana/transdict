@@ -11,7 +11,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -41,11 +43,14 @@ type Release struct {
 // Asset is one downloadable file of a release. Digest is GitHub's
 // "sha256:…" spelling when the source provides one; it is checked after the
 // download so a truncated or swapped file is never handed to the installer.
+// ChecksumsURL records a sibling SHA256SUMS.txt asset from the same release so
+// Download can still verify integrity when Digest is omitted.
 type Asset struct {
-	Name   string `json:"name"`
-	URL    string `json:"url"`
-	Size   int64  `json:"size"`
-	Digest string `json:"digest"`
+	Name         string `json:"name"`
+	URL          string `json:"url"`
+	Size         int64  `json:"size"`
+	Digest       string `json:"digest"`
+	ChecksumsURL string `json:"-"`
 }
 
 // DefaultSource is the official release feed: the repository's own releases.
@@ -85,11 +90,15 @@ type manifestAsset struct {
 // endpoint answers with a list, newest first, so a source can carry betas next
 // to published builds; without the switch they are skipped rather than offered
 // as an update.
-func Fetch(ctx context.Context, url string, includeBeta bool) (*Release, error) {
-	if strings.TrimSpace(url) == "" {
+func Fetch(ctx context.Context, rawURL string, includeBeta bool) (*Release, error) {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
 		return nil, errors.New("未设置更新源")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimSpace(url), nil)
+	if err := validateUpdateURL(rawURL); err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, errors.New("更新源地址无效")
 	}
@@ -97,7 +106,9 @@ func Fetch(ctx context.Context, url string, includeBeta bool) (*Release, error) 
 	// The client comes from netp so the proxy and 服务超时 settings apply here as
 	// well: a release host unreachable from the user's network is the same
 	// problem Google is.
-	resp, err := netp.Client(checkTimeout).Do(req)
+	client := netp.Client(checkTimeout)
+	client.CheckRedirect = checkRedirectURL
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("无法连接更新源: %w", err)
 	}
@@ -110,6 +121,40 @@ func Fetch(ctx context.Context, url string, includeBeta bool) (*Release, error) 
 		return nil, fmt.Errorf("读取更新源失败: %w", err)
 	}
 	return pick(data, includeBeta)
+}
+
+func validateUpdateURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return errors.New("更新源地址无效")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		if isLoopbackHost(u.Hostname()) {
+			return nil
+		}
+		return errors.New("更新源地址无效")
+	default:
+		return errors.New("更新源地址无效")
+	}
+}
+
+func checkRedirectURL(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("更新源地址无效")
+	}
+	return validateUpdateURL(req.URL.String())
+}
+
+func isLoopbackHost(host string) bool {
+	host = strings.TrimSpace(strings.ToLower(host))
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // pick reads whichever shape the source answered with and returns the release
@@ -141,12 +186,23 @@ func pick(data []byte, includeBeta bool) (*Release, error) {
 			URL:   firstOf(m.HTMLURL, m.URL),
 			Notes: firstOf(m.Notes, m.Body),
 		}
+		checksumsURL := ""
 		for _, a := range m.Assets {
-			url := firstOf(a.BrowserURL, a.URL)
-			if a.Name == "" || url == "" {
+			u := firstOf(a.BrowserURL, a.URL)
+			if a.Name == "" || u == "" {
 				continue
 			}
-			rel.Assets = append(rel.Assets, Asset{Name: a.Name, URL: url, Size: a.Size, Digest: a.Digest})
+			if isChecksumsAsset(a.Name) {
+				checksumsURL = u
+			}
+			rel.Assets = append(rel.Assets, Asset{Name: a.Name, URL: u, Size: a.Size, Digest: a.Digest})
+		}
+		if checksumsURL != "" {
+			for i := range rel.Assets {
+				if !isChecksumsAsset(rel.Assets[i].Name) && rel.Assets[i].ChecksumsURL == "" {
+					rel.Assets[i].ChecksumsURL = checksumsURL
+				}
+			}
 		}
 		if rel.Version == "" {
 			continue

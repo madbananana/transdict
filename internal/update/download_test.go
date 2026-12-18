@@ -89,4 +89,110 @@ func TestDownloadStreamsAndChecksTheSize(t *testing.T) {
 	if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
 		t.Error("a digest-mismatch download should be removed")
 	}
+
+	// Unsupported or malformed digest format must fail closed.
+	err = Download(context.Background(), Asset{URL: srv.URL, Size: int64(len(body)), Digest: "md5:deadbeef"}, path, nil)
+	if err == nil {
+		t.Fatal("unsupported digest algorithm should fail closed")
+	}
+}
+
+func TestChooseAssetHandlesUniversalMacOSNames(t *testing.T) {
+	rel := &Release{Assets: []Asset{
+		{Name: "transdict-macos-universal-arm64-amd64.dmg", URL: "https://example.test/u.dmg"},
+	}}
+	for _, arch := range []string{"arm64", "amd64"} {
+		if got := ChooseAsset(rel, "darwin", arch); got == nil || got.Name != "transdict-macos-universal-arm64-amd64.dmg" {
+			t.Errorf("ChooseAsset(darwin/%s) = %+v, want universal dmg", arch, got)
+		}
+	}
+	dual := &Release{Assets: []Asset{
+		{Name: "transdict-arm64-amd64.dmg", URL: "https://example.test/d.dmg"},
+	}}
+	for _, arch := range []string{"arm64", "amd64"} {
+		if got := ChooseAsset(dual, "darwin", arch); got == nil {
+			t.Errorf("ChooseAsset dual-arch(darwin/%s) = nil", arch)
+		}
+	}
+}
+
+func TestDownloadVerifiesAgainstSiblingSHA256Sums(t *testing.T) {
+	body := []byte("universal-dmg-payload")
+	sum := sha256.Sum256(body)
+	goodHex := hex.EncodeToString(sum[:])
+
+	var sumsBody string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/transdict.dmg", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(body)
+	})
+	mux.HandleFunc("/SHA256SUMS.txt", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(sumsBody))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// Wire through Fetch to confirm ChecksumsURL is populated automatically.
+	manifestSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{
+			"tag_name":"v2.0.0",
+			"html_url":"https://example.test/releases/v2.0.0",
+			"assets":[
+				{"name":"transdict.dmg","browser_download_url":"` + srv.URL + `/transdict.dmg","size":21},
+				{"name":"SHA256SUMS.txt","browser_download_url":"` + srv.URL + `/SHA256SUMS.txt"}
+			]
+		}`))
+	}))
+	defer manifestSrv.Close()
+
+	rel, err := Fetch(context.Background(), manifestSrv.URL, false)
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	asset := ChooseAsset(rel, "darwin", "arm64")
+	if asset == nil || asset.ChecksumsURL == "" {
+		t.Fatalf("ChooseAsset did not carry ChecksumsURL: %+v", asset)
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "transdict.dmg")
+
+	// Matching checksum passes.
+	sumsBody = goodHex + "  transdict.dmg\n"
+	if err := Download(context.Background(), *asset, path, nil); err != nil {
+		t.Fatalf("Download with matching SHA256SUMS.txt failed: %v", err)
+	}
+
+	// Mismatched checksum fails closed and removes file.
+	sumsBody = hex.EncodeToString(make([]byte, 32)) + " *transdict.dmg\n"
+	if err := Download(context.Background(), *asset, path, nil); err == nil {
+		t.Fatal("Download should fail when SHA256SUMS.txt does not match")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Error("corrupted file was not removed")
+	}
+
+	// Missing asset entry in SHA256SUMS.txt fails closed.
+	sumsBody = goodHex + "  other-file.dmg\n"
+	if err := Download(context.Background(), *asset, path, nil); err == nil {
+		t.Fatal("Download should fail when asset is missing from SHA256SUMS.txt")
+	}
+}
+
+func TestUpdateEnforcesHTTPSForRemoteHosts(t *testing.T) {
+	if _, err := Fetch(context.Background(), "http://example.com/releases.json", false); err == nil {
+		t.Error("Fetch accepted remote plain HTTP URL")
+	}
+	if err := Download(context.Background(), Asset{Name: "a.dmg", URL: "http://example.com/a.dmg"}, filepath.Join(t.TempDir(), "a.dmg"), nil); err == nil {
+		t.Error("Download accepted remote plain HTTP URL")
+	}
+
+	// Redirect from loopback HTTP to remote plain HTTP must also be blocked.
+	redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://evil.example.com/payload.dmg", http.StatusFound)
+	}))
+	defer redir.Close()
+	if err := Download(context.Background(), Asset{Name: "a.dmg", URL: redir.URL}, filepath.Join(t.TempDir(), "a.dmg"), nil); err == nil {
+		t.Error("Download followed redirect to remote plain HTTP URL")
+	}
 }

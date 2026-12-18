@@ -35,6 +35,10 @@ const (
 	// A wake request is one short word over a local socket. Anything slower
 	// than this means the primary is wedged, and waiting longer will not help.
 	notifyTimeout = 600 * time.Millisecond
+
+	// maxCommandBytes caps a wake request line so a malformed local peer cannot
+	// force unbounded memory allocation before the read deadline fires.
+	maxCommandBytes = 256
 )
 
 // Lock is the held lock. Keep it for the lifetime of the process: exit
@@ -60,6 +64,10 @@ func Acquire() (*Lock, error) {
 }
 
 func acquire(dir string) (*Lock, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	_ = os.Chmod(dir, 0o700)
 	file, err := os.OpenFile(filepath.Join(dir, lockName), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
@@ -84,6 +92,7 @@ func acquire(dir string) (*Lock, error) {
 		// beats two copies because the local pipe could not be created.
 		log.Printf("transdict: 无法监听唤醒请求: %v", err)
 	} else {
+		_ = os.Chmod(sock, 0o600)
 		l.ln = ln
 		go l.serve()
 	}
@@ -122,7 +131,7 @@ func (l *Lock) serve() {
 func answer(conn net.Conn, cmds chan string) {
 	defer conn.Close()
 	conn.SetReadDeadline(time.Now().Add(notifyTimeout))
-	line, err := bufio.NewReader(conn).ReadString('\n')
+	line, err := bufio.NewReader(io.LimitReader(conn, maxCommandBytes)).ReadString('\n')
 	if err != nil && line == "" {
 		return
 	}
