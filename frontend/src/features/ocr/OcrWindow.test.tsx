@@ -68,4 +68,16 @@ describe('OcrWindow', () => {
       expect(mocks.queryText).toHaveBeenCalledWith('Hello world\nSecond line', 'main')
     })
   })
+
+  it('uses compact English CTA label Translate text in en locale', async () => {
+    resetLocaleForTest('en')
+    render(<OcrWindow />)
+
+    const translateBtn = await screen.findByRole('button', { name: 'Translate text' })
+    fireEvent.click(translateBtn)
+
+    await waitFor(() => {
+      expect(mocks.queryText).toHaveBeenCalledWith('Hello world\nSecond line', 'main')
+    })
+  })
 })
