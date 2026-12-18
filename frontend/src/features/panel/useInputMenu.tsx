@@ -1,11 +1,9 @@
-// 应用内查询, on the query box: EasyDict's EZQueryMenuTextView prepends
-// `应用内查询 "<selection>"` to the text view's context menu, and a collapsed
-// caret uses the word under it. A WebKit textarea's menu cannot be extended, so
-// a right-click on a word gets this menu instead, carrying the edit actions the
-// field needs so replacing the native menu costs nothing.
-import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
-import { Service, errMsg, readAloud } from './api'
-import { t } from './i18n'
+// Right-click context menu for the ComposeBox textarea:
+// Look Up in App, Cut, Copy, Paste, Select All, and Speak.
+import { useEffect, useRef, useState, type MouseEvent, type ReactNode, type RefObject } from 'react'
+import { Icon } from '../../components'
+import { Service, readAloud, safeCall } from '../../services/api'
+import { t } from '../../services/i18n'
 
 const wordChar = /[\p{L}\p{N}_'’-]/u
 
@@ -17,8 +15,6 @@ interface MenuState {
   end: number
 }
 
-// wordAround widens a caret to the surrounding word, the same rule
-// wordmenu.tsx uses on result labels.
 function wordAround(text: string, caret: number): [number, number] {
   let start = Math.min(caret, text.length)
   let end = start
@@ -27,24 +23,20 @@ function wordAround(text: string, caret: number): [number, number] {
   return [start, end]
 }
 
-export function useInputMenu(opts: {
-  box: RefObject<HTMLTextAreaElement | null>
+export interface UseInputMenuOptions {
+  box: RefObject<HTMLTextAreaElement>
   from: 'main'
   onChange: (text: string) => void
   notice?: (msg: string) => void
   speakLang?: string
   beforeLookUp?: () => void
-  // onPasted runs after 粘贴 rewrote the value. The menu is this field's only
-  // paste path (the native menu is replaced), so it is where 粘贴后自动查询
-  // and the 输入时自动查询 cancellation hook in — the same place EasyDict's
-  // EZTextView.paste does it.
   onPasted?: (text: string) => void
-}) {
+}
+
+export function useInputMenu(opts: UseInputMenuOptions) {
   const [menu, setMenu] = useState<MenuState | null>(null)
   const boxRef = useRef<HTMLDivElement | null>(null)
 
-  // Keep the replacing menu inside the frame: with 朗读 its height passes the
-  // old fixed guess, and a long quoted word can pass the width too.
   useEffect(() => {
     const el = boxRef.current
     if (!menu || !el) return
@@ -58,25 +50,26 @@ export function useInputMenu(opts: {
     if (!menu) return
     const close = () => setMenu(null)
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') close()
+      if (e.key !== 'Escape' || e.isComposing) return
+      e.preventDefault()
+      e.stopPropagation()
+      close()
     }
     window.addEventListener('mousedown', close)
     window.addEventListener('scroll', close, true)
     window.addEventListener('resize', close)
-    window.addEventListener('keydown', onKey)
+    window.addEventListener('keydown', onKey, true)
     return () => {
       window.removeEventListener('mousedown', close)
       window.removeEventListener('scroll', close, true)
       window.removeEventListener('resize', close)
-      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('keydown', onKey, true)
     }
   }, [menu])
 
-  const onContextMenu = (e: React.MouseEvent<HTMLTextAreaElement>) => {
+  const onContextMenu = (e: MouseEvent<HTMLTextAreaElement>) => {
     const el = opts.box.current
     if (!el || e.target !== el) return
-    // The browser has already put the caret or selection where the click
-    // landed; a collapsed one still names the word the menu is about.
     let start = el.selectionStart ?? 0
     let end = el.selectionEnd ?? start
     if (start === end) [start, end] = wordAround(el.value, start)
@@ -89,9 +82,6 @@ export function useInputMenu(opts: {
     setMenu({ x: e.clientX, y: e.clientY, word, start, end })
   }
 
-  // apply rewrites the controlled value and leaves the caret where the edit
-  // ended; the state update has not reached the DOM yet, so the caret is set on
-  // the next frame.
   const apply = (next: string, caret: number) => {
     opts.onChange(next)
     requestAnimationFrame(() => {
@@ -107,15 +97,15 @@ export function useInputMenu(opts: {
     setMenu(null)
     if (!current) return
     opts.beforeLookUp?.()
-    void Service.QueryInApp(current.word, opts.from).catch((e) => opts.notice?.(errMsg(e)))
+    void safeCall(Service.QueryInApp(current.word, opts.from), (msg) => opts.notice?.(msg))
   }
 
   const copy = () => {
     const current = menu
     setMenu(null)
     if (!current) return
-    void Service.CopyText(current.word).then((ok) => {
-      if (!ok) opts.notice?.(t('复制失败，请手动选择文字'))
+    void safeCall(Service.CopyText(current.word), () => opts.notice?.(t('复制失败，请手动选择文字'))).then((ok) => {
+      if (ok === false) opts.notice?.(t('复制失败，请手动选择文字'))
     })
   }
 
@@ -125,7 +115,7 @@ export function useInputMenu(opts: {
     setMenu(null)
     if (!current || !el) return
     apply(el.value.slice(0, current.start) + el.value.slice(current.end), current.start)
-    void Service.CopyText(current.word).catch(() => undefined)
+    void safeCall(Service.CopyText(current.word))
   }
 
   const paste = () => {
@@ -134,15 +124,13 @@ export function useInputMenu(opts: {
     setMenu(null)
     if (!current || !el) return
     const value = el.value
-    void Service.ClipboardText()
-      .then((clip) => {
-        const text = clip.trim()
-        if (!text) return
-        const next = value.slice(0, current.start) + text + value.slice(current.end)
-        apply(next, current.start + text.length)
-        opts.onPasted?.(next)
-      })
-      .catch((e) => opts.notice?.(errMsg(e)))
+    void safeCall(Service.ClipboardText(), (msg) => opts.notice?.(msg)).then((clip) => {
+      const pasted = (clip ?? '').trim()
+      if (!pasted) return
+      const next = value.slice(0, current.start) + pasted + value.slice(current.end)
+      apply(next, current.start + pasted.length)
+      opts.onPasted?.(next)
+    })
   }
 
   const selectAll = () => {
@@ -153,8 +141,6 @@ export function useInputMenu(opts: {
     el.select()
   }
 
-  // 朗读 is the one NSTextView menu entry the webview cannot draw for us, so
-  // the replacing menu keeps it: EasyDict's native text menu offers Speech too.
   const speak = () => {
     const current = menu
     setMenu(null)
@@ -165,18 +151,33 @@ export function useInputMenu(opts: {
   const inputMenu: ReactNode = menu && (
     <div
       ref={boxRef}
-      className="wordmenu"
+      className="td-ctxmenu"
+      role="menu"
       style={{ left: menu.x, top: menu.y }}
       onMouseDown={(e) => e.stopPropagation()}
     >
-      <button className="lookup" onClick={lookUp}>{`${t('应用内查询')} "${menu.word}"`}</button>
-      <div className="qsep" />
-      <button onClick={cut}>{t('剪切')}</button>
-      <button onClick={copy}>{t('复制')}</button>
-      <button onClick={paste}>{t('粘贴')}</button>
-      <button onClick={selectAll}>{t('全选')}</button>
-      <div className="qsep" />
-      <button onClick={speak}>{t('朗读')}</button>
+      <button type="button" role="menuitem" className="td-ctxmenu__item td-ctxmenu__item--accent" onClick={lookUp}>
+        <Icon name="search" size={13} />
+        <span className="td-ctxmenu__label">{`${t('应用内查询')} "${menu.word}"`}</span>
+      </button>
+      <div className="td-ctxmenu__sep" role="separator" />
+      <button type="button" role="menuitem" className="td-ctxmenu__item" onClick={cut}>
+        <span>{t('剪切')}</span>
+      </button>
+      <button type="button" role="menuitem" className="td-ctxmenu__item" onClick={copy}>
+        <span>{t('复制')}</span>
+      </button>
+      <button type="button" role="menuitem" className="td-ctxmenu__item" onClick={paste}>
+        <span>{t('粘贴')}</span>
+      </button>
+      <button type="button" role="menuitem" className="td-ctxmenu__item" onClick={selectAll}>
+        <span>{t('全选')}</span>
+      </button>
+      <div className="td-ctxmenu__sep" role="separator" />
+      <button type="button" role="menuitem" className="td-ctxmenu__item" onClick={speak}>
+        <Icon name="speaker" size={13} />
+        <span>{t('朗读')}</span>
+      </button>
     </div>
   )
 
