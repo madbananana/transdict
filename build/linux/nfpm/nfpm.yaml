@@ -12,7 +12,7 @@ priority: "extra"
 maintainer: ${GIT_COMMITTER_NAME} <${GIT_COMMITTER_EMAIL}>
 description: "Cross-platform translation and dictionary tool"
 vendor: "Transdict"
-homepage: "https://wails.io"
+homepage: "https://github.com/madbananana/transdict"
 license: "MIT"
 release: "1"
 

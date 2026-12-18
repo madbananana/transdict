@@ -1,29 +1,108 @@
 name: Release
 
-# Pushing a v* tag builds the installers and publishes them as a GitHub
-# Release. A manual run builds the same artifacts without publishing, which is
-# the way to try the pipeline before tagging.
+# Pushing a v* tag verifies the codebase, builds installers for macOS / Windows /
+# Linux, publishes them to GitHub Releases with SHA256SUMS.txt, and immediately
+# deletes temporary workflow artifacts and tag-scoped caches so Actions storage
+# stays at zero. Manual runs default to dry-run (publish_release=false) with
+# 1-day artifact retention.
 on:
   push:
-    tags: ["v*"]
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       version:
-        description: "Version without the leading v (for example 0.2.0)"
+        description: 'Release version without leading v (e.g. 0.2.0)'
         required: true
-
-permissions:
-  contents: write
+        type: string
+      publish_release:
+        description: 'Publish artifacts to a GitHub Release (creates/updates tag v<version>)'
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.ref }}-${{ inputs.version || 'manual' }}
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
+  verify:
+    name: Verify Version, Frontend & Go Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve and validate release metadata
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            version="${INPUT_VERSION#v}"
+            release_tag="v${version}"
+            should_publish="${INPUT_PUBLISH:-false}"
+          else
+            release_tag="${GITHUB_REF_NAME}"
+            version="${release_tag#v}"
+            should_publish="true"
+          fi
+
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: Invalid semantic version '${version}' (expected x.y.z or x.y.z-prerelease)" >&2
+            exit 1
+          fi
+
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${release_tag}" >> "$GITHUB_OUTPUT"
+          echo "should_publish=${should_publish}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release: tag=${release_tag}, version=${version}, publish=${should_publish}"
+
+      - name: Install Linux WebKitGTK build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libwebkitgtk-6.0-dev pkg-config
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Test & build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      - name: Run Go vet & race tests
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
   macos:
-    # The Swift helper imports macOS 26's TranslationSession initializer, which
-    # the macos-15 image's SDK does not declare; macos-26 ships the newer Xcode.
+    name: macOS Universal (.dmg)
+    needs: verify
+    # The Swift helper imports macOS 26's TranslationSession(installedSource:target:)
+    # initializer, which the macos-15 SDK does not declare; macos-26 ships the newer Xcode.
     runs-on: macos-26
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -38,19 +117,11 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
-      - name: Resolve version
-        id: version
+      - name: Stamp release version
         shell: bash
         env:
-          INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-            version="$INPUT_VERSION"
-          else
-            version="${GITHUB_REF_NAME#v}"
-          fi
-          node build/stamp-version.mjs "$version"
-          echo "value=$version" >> "$GITHUB_OUTPUT"
+          APP_VERSION: ${{ needs.verify.outputs.version }}
+        run: node build/stamp-version.mjs "$APP_VERSION"
 
       - name: Install wails3
         shell: bash
@@ -58,41 +129,38 @@ jobs:
           go install github.com/wailsapp/wails/v3/cmd/wails3@v3.0.0
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
-      - name: Build universal app
-        env:
-          APP_VERSION: ${{ steps.version.outputs.value }}
-        run: wails3 task darwin:package:universal APP_VERSION="$APP_VERSION"
-
-      # create:app:bundle compiles apple-translate for the runner's own arch.
-      # A universal bundle needs both slices, and the bundle has to be signed
-      # again after the helper is replaced. Without a Developer ID certificate
-      # in the keychain the task signs ad-hoc; users then have to allow the app
-      # in System Settings on first launch.
-      - name: Make the Swift helper universal
+      - name: Build universal app & DMG
         shell: bash
-        run: |
-          helper="bin/transdict.app/Contents/MacOS/apple-translate"
-          swiftc -parse-as-library -O -target arm64-apple-macos15.0 \
-            -o "$RUNNER_TEMP/apple-translate-arm64" build/darwin/apple-translate.swift
-          swiftc -parse-as-library -O -target x86_64-apple-macos15.0 \
-            -o "$RUNNER_TEMP/apple-translate-x86_64" build/darwin/apple-translate.swift
-          lipo -create "$RUNNER_TEMP/apple-translate-arm64" "$RUNNER_TEMP/apple-translate-x86_64" \
-            -output "$helper"
-          codesign --force --deep --sign - bin/transdict.app
-
-      - name: Create DMG
         env:
-          APP_VERSION: ${{ steps.version.outputs.value }}
-        run: wails3 task darwin:create:dmg APP_VERSION="$APP_VERSION"
+          APP_VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          wails3 task darwin:package:universal APP_VERSION="$APP_VERSION" SIGN_IDENTITY="-"
+
+          for bin in bin/transdict.app/Contents/MacOS/transdict bin/transdict.app/Contents/MacOS/apple-translate; do
+            archs="$(lipo -archs "$bin")"
+            echo "${bin}: ${archs}"
+            if [[ "$archs" != *"arm64"* || "$archs" != *"x86_64"* ]]; then
+              echo "ERROR: Expected universal binary (arm64 + x86_64) for ${bin}, got: ${archs}" >&2
+              exit 1
+            fi
+          done
+
+          wails3 task darwin:create:dmg APP_VERSION="$APP_VERSION"
+          ls -lh bin/transdict.dmg
 
       - uses: actions/upload-artifact@v4
         with:
           name: macos-dmg
-          path: bin/*.dmg
+          path: bin/transdict.dmg
+          retention-days: 1
           if-no-files-found: error
 
   windows:
+    name: Windows AMD64 Installer (.exe)
+    needs: verify
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -107,19 +175,11 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
-      - name: Resolve version
-        id: version
+      - name: Stamp release version
         shell: bash
         env:
-          INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-            version="$INPUT_VERSION"
-          else
-            version="${GITHUB_REF_NAME#v}"
-          fi
-          node build/stamp-version.mjs "$version"
-          echo "value=$version" >> "$GITHUB_OUTPUT"
+          APP_VERSION: ${{ needs.verify.outputs.version }}
+        run: node build/stamp-version.mjs "$APP_VERSION"
 
       - name: Install wails3
         shell: bash
@@ -134,6 +194,7 @@ jobs:
         shell: pwsh
         run: |
           $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          if (Test-Path $makensis) { exit 0 }
           for ($i = 1; $i -le 3; $i++) {
             choco install nsis --no-progress -y
             if (Test-Path $makensis) { exit 0 }
@@ -145,19 +206,24 @@ jobs:
       - name: Build installer
         shell: bash
         env:
-          APP_VERSION: ${{ steps.version.outputs.value }}
+          APP_VERSION: ${{ needs.verify.outputs.version }}
         run: |
           export PATH="$PATH:/c/Program Files (x86)/NSIS"
           wails3 task windows:package ARCH=amd64 APP_VERSION="$APP_VERSION"
+          ls -lh bin/transdict-amd64-installer.exe
 
       - uses: actions/upload-artifact@v4
         with:
           name: windows-installer
           path: bin/transdict-amd64-installer.exe
+          retention-days: 1
           if-no-files-found: error
 
   linux:
+    name: Linux AMD64 (.AppImage & .deb)
+    needs: verify
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       # appimagetool is itself an AppImage; extracting it avoids needing FUSE
       # on a runner that never mounts one.
@@ -170,7 +236,7 @@ jobs:
       - name: Install WebKitGTK build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-dev
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libwebkitgtk-6.0-dev pkg-config
 
       - uses: actions/setup-go@v5
         with:
@@ -183,18 +249,10 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
-      - name: Resolve version
-        id: version
+      - name: Stamp release version
         env:
-          INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-            version="$INPUT_VERSION"
-          else
-            version="${GITHUB_REF_NAME#v}"
-          fi
-          node build/stamp-version.mjs "$version"
-          echo "value=$version" >> "$GITHUB_OUTPUT"
+          APP_VERSION: ${{ needs.verify.outputs.version }}
+        run: node build/stamp-version.mjs "$APP_VERSION"
 
       - name: Install wails3
         run: |
@@ -203,12 +261,13 @@ jobs:
 
       - name: Build packages
         env:
-          APP_VERSION: ${{ steps.version.outputs.value }}
+          APP_VERSION: ${{ needs.verify.outputs.version }}
           # nfpm expands ${GOARCH} in its manifest; the Taskfile does not export it.
           GOARCH: amd64
         run: |
           wails3 task linux:create:deb APP_VERSION="$APP_VERSION"
           wails3 task linux:create:appimage APP_VERSION="$APP_VERSION"
+          ls -lh bin/*.deb bin/*.AppImage
 
       - uses: actions/upload-artifact@v4
         with:
@@ -216,49 +275,117 @@ jobs:
           path: |
             bin/*.deb
             bin/*.AppImage
+          retention-days: 1
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [macos, windows, linux]
+    name: Publish GitHub Release & Clean Up Quota
+    if: needs.verify.outputs.should_publish == 'true'
+    permissions:
+      contents: write
+      actions: write
+    needs:
+      - verify
+      - macos
+      - windows
+      - linux
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          # The release body comes from the tag's own message, which only exists
-          # locally when tags are fetched; checkout does not fetch them by default.
+          # The release body comes from the annotated tag's own message, which
+          # only exists locally when tags are fetched.
           fetch-tags: true
 
       - uses: actions/download-artifact@v4
         with:
-          path: release
+          path: release-artifacts
           merge-multiple: true
 
-      # An annotated tag's message is the release body the update window shows.
-      # A lightweight tag has no message, and generate_release_notes fills in.
-      - name: Read the annotated tag message
-        id: notes
+      - name: Verify updater asset filenames & generate SHA256SUMS.txt
+        shell: bash
         run: |
-          body=$(git tag -l --format='%(contents)' "$GITHUB_REF_NAME")
-          if [ -n "$body" ]; then
-            {
-              echo 'body<<EOF'
-              echo "$body"
-              echo 'EOF'
-            } >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          cd release-artifacts
+
+          # Preserve the exact filenames expected by internal/update/download.go:
+          # - macOS universal DMG must NOT contain arm64/amd64 tokens
+          # - Windows installer must contain "installer" and arch token
+          for required in transdict.dmg transdict-amd64-installer.exe transdict-x86_64.AppImage transdict.deb; do
+            if [ ! -f "$required" ]; then
+              echo "ERROR: Missing required release asset: ${required}" >&2
+              ls -la
+              exit 1
+            fi
+          done
+
+          sha256sum -- * > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt ./SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.verify.outputs.release_tag }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          # An annotated tag's message is the release body the in-app update
+          # window displays; lightweight tags fall back to GitHub generated notes.
+          BODY="$(git tag -l --format='%(contents)' "$TAG" || true)"
+          HAS_NOTES="false"
+          if [ -n "$(printf '%s' "$BODY" | tr -d '[:space:]')" ]; then
+            printf '%s\n' "$BODY" > release_notes.md
+            HAS_NOTES="true"
           fi
 
-      # generate_release_notes makes GitHub ignore a supplied body, so the two
-      # cases are separate steps instead of one call with both switches.
-      - uses: softprops/action-gh-release@v2
-        if: steps.notes.outputs.body != ''
-        with:
-          files: release/*
-          body: ${{ steps.notes.outputs.body }}
+          PRERELEASE_ARGS=()
+          if [[ "$VERSION" == *-* ]]; then
+            PRERELEASE_ARGS+=(--prerelease)
+          fi
 
-      - uses: softprops/action-gh-release@v2
-        if: steps.notes.outputs.body == ''
-        with:
-          files: release/*
-          generate_release_notes: true
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-artifacts/* --clobber
+            if [ "$HAS_NOTES" = "true" ]; then
+              gh release edit "$TAG" --notes-file release_notes.md
+            fi
+          else
+            CREATE_ARGS=(--title "$TAG")
+            if [[ "$GITHUB_REF" != "refs/tags/${TAG}" ]]; then
+              CREATE_ARGS+=(--target "$GITHUB_SHA")
+            fi
+            if [ "$HAS_NOTES" = "true" ]; then
+              CREATE_ARGS+=(--notes-file release_notes.md)
+            else
+              CREATE_ARGS+=(--generate-notes)
+            fi
+            gh release create "$TAG" release-artifacts/* "${CREATE_ARGS[@]}" "${PRERELEASE_ARGS[@]}"
+          fi
+
+      - name: Clean up temporary workflow artifacts & tag caches
+        if: success()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.verify.outputs.release_tag }}
+        run: |
+          echo "Deleting temporary artifacts for workflow run ${GITHUB_RUN_ID}..."
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" \
+            | jq -r '.artifacts[].id' \
+            | while IFS= read -r id; do
+                [ -n "$id" ] || continue
+                gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/artifacts/${id}" && echo "Deleted artifact ${id}"
+              done
+
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            echo "Deleting non-reusable tag-scoped caches for ${TAG}..."
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" \
+              | jq -r --arg tag "${TAG}" '.actions_caches[] | select(.ref == ("refs/tags/" + $tag) or .ref == ("refs/heads/refs/tags/" + $tag)) | .id' \
+              | while IFS= read -r cid; do
+                  [ -n "$cid" ] || continue
+                  gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/${cid}" && echo "Deleted tag cache ${cid}"
+                done
+          fi

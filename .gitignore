@@ -1,18 +1,15 @@
 # Build output
-bin
-.task
+/bin/
+/.task/
 frontend/dist
 frontend/node_modules
 *.syso
-build/linux/appimage/build
+build/linux/transdict.desktop
+build/linux/appimage/build/
+build/linux/appimage/transdict
+build/linux/appimage/transdict.png
 build/windows/nsis/MicrosoftEdgeWebview2Setup.exe
 build/windows/nsis/*.exe
-
-# Mobile generated (per-machine; overlays hold absolute paths)
-build/ios/xcode/overlay.json
-build/ios/xcode/gen/
-build/android/overlay.json
-build/android/gen/
 
 # Editors
 .openidea/

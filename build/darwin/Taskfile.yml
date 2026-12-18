@@ -3,15 +3,12 @@ version: '3'
 includes:
   common: ../Taskfile.yml
 
-vars:
-  # Docker image for cross-compilation (used when building on non-macOS)
-  CROSS_IMAGE: wails-cross
-
 tasks:
   build:
-    summary: Builds the application
+    summary: Builds the application natively on macOS
+    platforms: [darwin]
     cmds:
-      - task: '{{if eq OS "darwin"}}build:native{{else}}build:docker{{end}}'
+      - task: build:native
         vars:
           ARCH: '{{.ARCH}}'
           DEV: '{{.DEV}}'
@@ -26,6 +23,7 @@ tasks:
   build:native:
     summary: Builds the application natively on macOS
     internal: true
+    platforms: [darwin]
     deps:
       - task: common:go:mod:tidy
       - task: common:build:frontend
@@ -55,39 +53,9 @@ tasks:
       CGO_LDFLAGS: "-mmacosx-version-min=12.0"
       MACOSX_DEPLOYMENT_TARGET: "12.0"
 
-  build:docker:
-    summary: Cross-compiles for macOS using Docker (for Linux/Windows hosts)
-    internal: true
-    deps:
-      - task: common:build:frontend
-        vars:
-          OBFUSCATED:
-            ref: .OBFUSCATED
-      - task: common:generate:icons
-    preconditions:
-      - sh: docker info > /dev/null 2>&1
-        msg: "Docker is required for cross-compilation. Please install Docker."
-      - sh: docker image inspect {{.CROSS_IMAGE}} > /dev/null 2>&1
-        msg: |
-          Docker image '{{.CROSS_IMAGE}}' not found.
-          Build it first: wails3 task setup:docker
-    cmds:
-      - docker run --rm -v "{{.ROOT_DIR}}:/app" {{.DOCKER_MOUNTS}} -e APP_NAME="{{.APP_NAME}}" {{if .EXTRA_TAGS}}-e EXTRA_TAGS="{{.EXTRA_TAGS}}"{{end}} {{if eq .OBFUSCATED "true"}}-e OBFUSCATED=true{{end}} {{if .GARBLE_ARGS}}-e GARBLE_ARGS="{{.GARBLE_ARGS}}"{{end}} {{.CROSS_IMAGE}} darwin {{.DOCKER_ARCH}}
-      - cmd: docker run --rm -v "{{.ROOT_DIR}}:/app" alpine chown -R $(id -u):$(id -g) /app/bin
-        platforms: [linux, darwin]
-      - mkdir -p {{.BIN_DIR}}
-      - mv "bin/{{.APP_NAME}}-darwin-{{.DOCKER_ARCH}}" "{{.OUTPUT}}"
-    vars:
-      DOCKER_ARCH: '{{if eq .ARCH "arm64"}}arm64{{else if eq .ARCH "amd64"}}amd64{{else}}arm64{{end}}'
-      DEFAULT_OUTPUT: '{{.BIN_DIR}}/{{.APP_NAME}}'
-      OUTPUT: '{{ .OUTPUT | default .DEFAULT_OUTPUT }}'
-      # Generate Docker volume mounts: Go module cache + go.mod replace directives
-      # Uses wails3 tool docker-mounts for cross-platform compatibility (Windows/Linux/macOS)
-      DOCKER_MOUNTS:
-        sh: 'wails3 tool docker-mounts'
-
   build:universal:
     summary: Builds darwin universal binary (arm64 + amd64)
+    platforms: [darwin]
     deps:
       - task: build
         vars:
@@ -98,40 +66,72 @@ tasks:
           ARCH: arm64
           OUTPUT: "{{.BIN_DIR}}/{{.APP_NAME}}-arm64"
     cmds:
-      - task: '{{if eq OS "darwin"}}build:universal:lipo:native{{else}}build:universal:lipo:go{{end}}'
+      - task: build:universal:lipo:native
 
   build:universal:lipo:native:
     summary: Creates universal binary using native lipo (macOS)
     internal: true
+    platforms: [darwin]
     cmds:
       - lipo -create -output "{{.BIN_DIR}}/{{.APP_NAME}}" "{{.BIN_DIR}}/{{.APP_NAME}}-amd64" "{{.BIN_DIR}}/{{.APP_NAME}}-arm64"
       - rm "{{.BIN_DIR}}/{{.APP_NAME}}-amd64" "{{.BIN_DIR}}/{{.APP_NAME}}-arm64"
 
-  build:universal:lipo:go:
-    summary: Creates universal binary using wails3 tool lipo (Linux/Windows)
+  build:apple-translate:
+    summary: Compiles the Swift Apple Translate helper for the host architecture
     internal: true
+    platforms: [darwin]
     cmds:
-      - wails3 tool lipo -output "{{.BIN_DIR}}/{{.APP_NAME}}" -input "{{.BIN_DIR}}/{{.APP_NAME}}-amd64" -input "{{.BIN_DIR}}/{{.APP_NAME}}-arm64"
-      - rm -f "{{.BIN_DIR}}/{{.APP_NAME}}-amd64" "{{.BIN_DIR}}/{{.APP_NAME}}-arm64"
+      - swiftc -parse-as-library -O -target "$(uname -m)-apple-macos15.0" -o "{{.OUTPUT}}" build/darwin/apple-translate.swift
+
+  build:apple-translate:universal:
+    summary: Compiles the universal Swift Apple Translate helper (arm64 + x86_64)
+    internal: true
+    platforms: [darwin]
+    cmds:
+      - |
+        set -euo pipefail
+        tmp="$(mktemp -d)"
+        trap 'rm -rf "$tmp"' EXIT
+        swiftc -parse-as-library -O -target arm64-apple-macos15.0 -o "$tmp/apple-translate-arm64" build/darwin/apple-translate.swift
+        swiftc -parse-as-library -O -target x86_64-apple-macos15.0 -o "$tmp/apple-translate-x86_64" build/darwin/apple-translate.swift
+        lipo -create "$tmp/apple-translate-arm64" "$tmp/apple-translate-x86_64" -output "{{.OUTPUT}}"
 
   package:
     summary: Packages the application into a `.app` bundle
+    platforms: [darwin]
     deps:
       - task: build
     cmds:
       - task: create:app:bundle
+        vars:
+          SIGN_IDENTITY: '{{.SIGN_IDENTITY}}'
 
   package:universal:
-    summary: Packages darwin universal binary (arm64 + amd64)
+    summary: Packages darwin universal binary and Swift helper (arm64 + amd64)
+    platforms: [darwin]
     deps:
       - task: build:universal
     cmds:
       - task: create:app:bundle
+        vars:
+          UNIVERSAL: "true"
+          SIGN_IDENTITY: '{{.SIGN_IDENTITY}}'
 
   package:dmg:
     summary: Packages the application into a styled `.dmg`
+    platforms: [darwin]
     deps:
       - task: package
+    cmds:
+      - task: create:dmg
+
+  package:dmg:universal:
+    summary: Packages the universal application into a styled `.dmg`
+    platforms: [darwin]
+    deps:
+      - task: package:universal
+        vars:
+          SIGN_IDENTITY: '{{.SIGN_IDENTITY}}'
     cmds:
       - task: create:dmg
 
@@ -155,9 +155,11 @@ tasks:
       DMG_WINDOW_HEIGHT: '{{.DMG_WINDOW_HEIGHT | default "380"}}'
       DMG_FILES: '{{.DMG_FILES | default ""}}'
 
-
   create:app:bundle:
     summary: Creates an `.app` bundle
+    platforms: [darwin]
+    vars:
+      UNIVERSAL: '{{.UNIVERSAL | default "false"}}'
     cmds:
       # A reused bundle can acquire Finder metadata in synced folders. Build a
       # fresh bundle so codesign never has to replace a contaminated signature.
@@ -172,13 +174,19 @@ tasks:
       - cp "{{.BIN_DIR}}/{{.APP_NAME}}" "{{.BIN_DIR}}/{{.APP_NAME}}.app/Contents/MacOS"
       # 苹果翻译 is Swift-only; the helper is compiled into the bundle beside
       # the Go binary so it is signed by the same codesign pass.
-      - swiftc -parse-as-library -O -target "$(uname -m)-apple-macos15.0" -o "{{.BIN_DIR}}/{{.APP_NAME}}.app/Contents/MacOS/apple-translate" build/darwin/apple-translate.swift
+      - task: '{{if eq .UNIVERSAL "true"}}build:apple-translate:universal{{else}}build:apple-translate{{end}}'
+        vars:
+          OUTPUT: '{{.BIN_DIR}}/{{.APP_NAME}}.app/Contents/MacOS/apple-translate'
       - cp build/darwin/Info.plist "{{.BIN_DIR}}/{{.APP_NAME}}.app/Contents"
-      - task: '{{if eq OS "darwin"}}codesign:bundle{{else}}codesign:skip{{end}}'
+      - node build/stamp-bundle-version.mjs "{{.BIN_DIR}}/{{.APP_NAME}}.app/Contents/Info.plist" "{{.APP_VERSION}}"
+      - task: codesign:bundle
+        vars:
+          SIGN_IDENTITY: '{{.SIGN_IDENTITY}}'
 
   codesign:bundle:
     summary: Signs the app bundle, preferring a real identity over ad-hoc (macOS only)
     internal: true
+    platforms: [darwin]
     vars:
       # macOS stores the Screen Recording grant against the bundle's Designated
       # Requirement. An ad-hoc signature's requirement is its cdhash, so every
@@ -200,13 +208,8 @@ tasks:
         codesign --verify --deep --strict "{{.BUNDLE}}"
         echo "signed {{.BUNDLE}} with: $identity"
 
-  codesign:skip:
-    summary: Skips codesigning when cross-compiling
-    internal: true
-    cmds:
-      - 'echo "Skipping codesign (not available on {{OS}}). Sign the .app on macOS before distribution."'
-
   run:
+    platforms: [darwin]
     cmds:
       - wails3 tool prepare-macos-output --dir "{{.BIN_DIR}}"
       - test -n "{{.BIN_DIR}}" && test -n "{{.APP_NAME}}" && rm -rf -- "{{.BIN_DIR}}/{{.APP_NAME}}.dev.app"
@@ -218,7 +221,9 @@ tasks:
           cp build/darwin/Assets.car "{{.BIN_DIR}}/{{.APP_NAME}}.dev.app/Contents/Resources"
         fi
       - cp "{{.BIN_DIR}}/{{.APP_NAME}}" "{{.BIN_DIR}}/{{.APP_NAME}}.dev.app/Contents/MacOS"
-      - swiftc -parse-as-library -O -target "$(uname -m)-apple-macos15.0" -o "{{.BIN_DIR}}/{{.APP_NAME}}.dev.app/Contents/MacOS/apple-translate" build/darwin/apple-translate.swift
+      - task: build:apple-translate
+        vars:
+          OUTPUT: '{{.BIN_DIR}}/{{.APP_NAME}}.dev.app/Contents/MacOS/apple-translate'
       - cp "build/darwin/Info.dev.plist" "{{.BIN_DIR}}/{{.APP_NAME}}.dev.app/Contents/Info.plist"
       - task: codesign:bundle
         vars:
@@ -231,6 +236,7 @@ tasks:
       Signs the .app bundle for distribution.
       Uses signing identity from `wails3 setup` (stored in ~/.config/wails/defaults.yaml).
       Override with: task darwin:sign -- --identity "Developer ID Application: ..."
+    platforms: [darwin]
     deps:
       - task: package
     cmds:
@@ -244,6 +250,7 @@ tasks:
 
       First-time setup:
         wails3 setup
+    platforms: [darwin]
     deps:
       - task: package
     cmds:

@@ -18,8 +18,6 @@ includes:
   windows: ./build/windows/Taskfile.yml
   darwin: ./build/darwin/Taskfile.yml
   linux: ./build/linux/Taskfile.yml
-  ios: ./build/ios/Taskfile.yml
-  android: ./build/android/Taskfile.yml
 
 tasks:
   build:
@@ -42,32 +40,38 @@ tasks:
     cmds:
       - wails3 dev -config ./build/config.yml -port {{.VITE_PORT}}
 
+  verify:
+    summary: Runs frontend tests/build and Go vet/race tests locally
+    cmds:
+      - task: common:install:frontend:deps
+      - cmd: npm test && npm run build
+        dir: frontend
+      - go vet ./...
+      - go test -race -count=1 ./...
+
+  release:local:darwin:
+    summary: Builds a local macOS universal DMG without using GitHub Actions runners
+    platforms: [darwin]
+    vars:
+      LOCAL_VERSION:
+        sh: 'if [ -n "{{.APP_VERSION}}" ] && [ "{{.APP_VERSION}}" != "0.1.0" ]; then echo "{{.APP_VERSION}}"; else git describe --tags --abbrev=0 2>/dev/null | sed "s/^v//" || echo "0.1.0"; fi'
+    cmds:
+      - wails3 task darwin:package:dmg:universal APP_VERSION="{{.LOCAL_VERSION}}"{{if .SIGN_IDENTITY}} SIGN_IDENTITY="{{.SIGN_IDENTITY}}"{{end}}
+      - |
+        set -euo pipefail
+        for bin in "{{.BIN_DIR}}/{{.APP_NAME}}.app/Contents/MacOS/{{.APP_NAME}}" "{{.BIN_DIR}}/{{.APP_NAME}}.app/Contents/MacOS/apple-translate"; do
+          archs="$(lipo -archs "$bin")"
+          echo "${bin}: ${archs}"
+          if [[ "$archs" != *"arm64"* || "$archs" != *"x86_64"* ]]; then
+            echo "ERROR: Expected arm64 + x86_64 in ${bin}, got: ${archs}" >&2
+            exit 1
+          fi
+        done
+        shasum -a 256 "{{.BIN_DIR}}/{{.APP_NAME}}.dmg"
+        echo "Built local macOS universal DMG for v{{.LOCAL_VERSION}}: {{.BIN_DIR}}/{{.APP_NAME}}.dmg"
+        echo "To upload manually to an existing release: gh release upload v{{.LOCAL_VERSION}} {{.BIN_DIR}}/{{.APP_NAME}}.dmg --clobber"
+
   install:msix:tools:
     summary: Installs tools required for Windows MSIX packaging
     cmds:
       - task: windows:install:msix:tools
-
-  setup:docker:
-    summary: Builds Docker image for cross-compilation (~800MB download)
-    cmds:
-      - task: common:setup:docker
-
-  build:server:
-    summary: Builds the application in server mode (no GUI, HTTP server only)
-    cmds:
-      - task: common:build:server
-
-  run:server:
-    summary: Runs the application in server mode
-    cmds:
-      - task: common:run:server
-
-  build:docker:
-    summary: Builds a Docker image for server mode deployment
-    cmds:
-      - task: common:build:docker
-
-  run:docker:
-    summary: Builds and runs the Docker image
-    cmds:
-      - task: common:run:docker
