@@ -14,6 +14,16 @@ import "../github.com/wailsapp/wails/v3/internal/eventcreate.js";
 export const AppCommand = "app:command";
 
 /**
+ * Name of the custom event "app:config".
+ */
+export const AppConfig = "app:config";
+
+/**
+ * Name of the custom event "app:menu-action".
+ */
+export const AppMenuAction = "app:menu-action";
+
+/**
  * Name of the custom event "app:theme".
  */
 export const AppTheme = "app:theme";
@@ -22,6 +32,11 @@ export const AppTheme = "app:theme";
  * Name of the custom event "app:ui-lang".
  */
 export const AppUiLang = "app:ui-lang";
+
+/**
+ * Name of the custom event "app:update-changed".
+ */
+export const AppUpdateChanged = "app:update-changed";
 
 /**
  * Name of the custom event "query:busy".

@@ -11,6 +11,7 @@ export {
 export type {
     Busy,
     CaptureArea,
+    MenuAction,
     OCRPreview,
     PermissionState,
     ServiceHelp,

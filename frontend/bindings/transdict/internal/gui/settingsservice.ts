@@ -247,8 +247,8 @@ export function Version(): $CancellablePromise<string> {
 
 /**
  * VocabularyDirWritable is 生词本's 所选目录不可写。warning. A path that does not
- * exist yet stays usable: the notebook creates the folder on the first write,
- * so probing here must not treat "not created" as "cannot create".
+ * exist yet stays usable only when its nearest existing ancestor directory is
+ * writable; permission errors (EACCES) and non-directories always return false.
  */
 export function VocabularyDirWritable(dir: string): $CancellablePromise<boolean> {
     return $Call.ByID(267263572, dir);

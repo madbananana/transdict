@@ -88,6 +88,10 @@ export function Ask(req: query$0.Request): $CancellablePromise<void> {
     return $Call.ByID(3840712961, req);
 }
 
+/**
+ * Cancel aborts any active capture session, resets both silent and ocrOnly
+ * mode flags, and tears down overlays outside the mutex.
+ */
 export function Cancel(): $CancellablePromise<void> {
     return $Call.ByID(2246721322);
 }
@@ -302,7 +306,8 @@ export function IconQuery(): $CancellablePromise<void> {
 /**
  * ImportConfigFile reads a config the user picked and applies it whole. The
  * store refuses a file that shares no field with a Config rather than resetting
- * the app with whatever JSON was selected.
+ * the app with whatever JSON was selected, and ValidateAndNormalize validates
+ * every imported value before persisting.
  */
 export function ImportConfigFile(): $CancellablePromise<string> {
     return $Call.ByID(350967953);
@@ -616,7 +621,9 @@ export function Restart(): $CancellablePromise<void> {
 
 /**
  * Retry re-runs a single dictionary or translation service on the current text,
- * leaving the other rows untouched.
+ * leaving the other rows untouched. It uses ticket tracking, cancellation, and
+ * streaming RetryPartial so stale retries never overwrite newer queries and
+ * StopTranslate works during retries.
  */
 export function Retry(providerID: string): $CancellablePromise<void> {
     return $Call.ByID(2747268018, providerID);
@@ -624,7 +631,9 @@ export function Retry(providerID: string): $CancellablePromise<void> {
 
 /**
  * RetryOCR re-runs one recognition service on the stored crop, then rebuilds the
- * rest of the response from the text it produced.
+ * rest of the response from the text it produced. It participates in run ticket
+ * tracking and cancellation so a newer query cancels and supersedes it, and it
+ * streams partial OCR/translation updates without stealing focus.
  */
 export function RetryOCR(providerID: string): $CancellablePromise<void> {
     return $Call.ByID(3239602234, providerID);

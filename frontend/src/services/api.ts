@@ -18,11 +18,21 @@ import {
 } from './audio'
 
 import { Service, SettingsService } from '../../bindings/transdict/internal/gui/index.js'
-import { AppCommand, AppTheme, AppUiLang, QueryBusy, QueryResult } from '../../bindings/events/index.js'
+import {
+  AppCommand,
+  AppConfig,
+  AppMenuAction,
+  AppTheme,
+  AppUiLang,
+  AppUpdateChanged,
+  QueryBusy,
+  QueryResult,
+} from '../../bindings/events/index.js'
 
 import type {
   Busy,
   CaptureArea,
+  MenuAction,
   OCRPreview,
   PermissionState,
   UpdateInfo,
@@ -150,23 +160,20 @@ export function onCommand(fn: (name: string) => void): () => void {
   })
 }
 
-export interface MenuAction {
-  target: Role
-  action: string
-}
+export type { MenuAction }
 
 export function onMenuAction(role: Role, fn: (action: string) => void): () => void {
-  return Events.On('app:menu-action', (ev: { data: MenuAction }) => {
+  return Events.On(AppMenuAction, (ev: { data: MenuAction }) => {
     if (ev?.data && ev.data.target === role) fn(ev.data.action)
   })
 }
 
 export function onConfig(fn: () => void): () => void {
-  return Events.On('app:config', () => fn())
+  return Events.On(AppConfig, () => fn())
 }
 
 export function onUpdateChanged(fn: (i: UpdateInfo) => void): () => void {
-  return Events.On('app:update-changed', (ev: { data: UpdateInfo }) => {
+  return Events.On(AppUpdateChanged, (ev: { data: UpdateInfo }) => {
     if (ev?.data) fn(ev.data)
   })
 }

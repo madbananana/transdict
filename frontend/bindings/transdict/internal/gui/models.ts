@@ -28,6 +28,16 @@ export interface CaptureArea {
 }
 
 /**
+ * MenuAction names one 快捷键 menu item and the window it belongs to. The menu
+ * and the in-window keys answer the same action names, in EasyDict's
+ * ShortcutAction spelling.
+ */
+export interface MenuAction {
+    "target": string;
+    "action": string;
+}
+
+/**
  * OCRPreview is what the OCR 窗口 draws: the picture that was recognized, every
  * service's lines with their boxes in crop pixels, and the merged text that came
  * out of them. EasyDict shows the same three pieces side by side; nothing here

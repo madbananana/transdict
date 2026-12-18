@@ -16,8 +16,11 @@ declare module "@wailsio/runtime" {
     namespace Events {
         interface CustomEvents {
             "app:command": string;
+            "app:config": void;
+            "app:menu-action": gui$0.MenuAction;
             "app:theme": string;
             "app:ui-lang": string;
+            "app:update-changed": gui$0.UpdateInfo;
             "query:busy": gui$0.Busy;
             "query:result": query$0.Response;
         }
