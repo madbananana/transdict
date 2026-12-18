@@ -216,6 +216,10 @@ func (c *cliProvider) execRun(ctx context.Context, path string, args []string, s
 	defer cancel()
 
 	cmd := exec.CommandContext(ctx, path, args...)
+	// A wrapper script (or child that spawns grandchildren) can keep stdout/stderr
+	// open after the direct child is killed on context cancellation; WaitDelay
+	// bounds pipe drain so cancellation returns promptly on Linux/macOS/Windows.
+	cmd.WaitDelay = 200 * time.Millisecond
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}

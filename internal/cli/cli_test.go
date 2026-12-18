@@ -174,6 +174,13 @@ func TestTrayMenuTicksTheMenuBarIconStyle(t *testing.T) {
 	if cfg.MenuBarIconStyle != settings.MenuBarIconRounded {
 		t.Fatalf("默认图标样式 = %q, want rounded", cfg.MenuBarIconStyle)
 	}
+	if runtime.GOOS != "darwin" {
+		menu := trayMenu(cfg, trayActions{})
+		if menu.FindByLabel(l10n.T("圆角")) != nil || menu.FindByLabel(l10n.T("方形")) != nil {
+			t.Fatalf("非 macOS 托盘不应包含菜单栏图标样式项")
+		}
+		return
+	}
 	check := func(cfg settings.Config, name string, want bool) {
 		t.Helper()
 		it := trayMenu(cfg, trayActions{}).FindByLabel(l10n.T(name))

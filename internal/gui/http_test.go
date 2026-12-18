@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -120,9 +121,21 @@ func TestServiceKindReadsEasydictServiceNames(t *testing.T) {
 		{"Google", "google", "translate"},
 		{"youdao", "youdao", "translate"},
 		{"OpenAI", "openai", "translate"},
-		{"AppleDictionary", "apple", "dict"},
-		{"Apple", "apple", "translate"},
 		{"microsoft", "bing", "translate"},
+	}
+	if runtime.GOOS == "darwin" {
+		cases = append(cases,
+			struct {
+				name     string
+				kind     string
+				category string
+			}{"AppleDictionary", "apple", "dict"},
+			struct {
+				name     string
+				kind     string
+				category string
+			}{"Apple", "apple", "translate"},
+		)
 	}
 	for _, tc := range cases {
 		kind, category, ok := localapi.ServiceKind(cfg, tc.name)

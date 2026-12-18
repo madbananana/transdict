@@ -417,10 +417,6 @@ func Default() Config {
 			{ID: "tr-youdao", Category: CatTranslate, Kind: "youdao", Label: "有道", Enabled: true},
 			{ID: "tr-openai", Category: CatTranslate, Kind: "openai", Label: "AI 模型", Enabled: false,
 				BaseURL: "https://api.openai.com/v1", Model: "gpt-4o-mini"},
-			// 苹果翻译 works offline once the pair's language pack is
-			// downloaded, so it is offered disabled rather than on: a query
-			// with a missing pack answers with an actionable error.
-			{ID: "tr-apple", Category: CatTranslate, Kind: "apple", Label: "苹果翻译", Enabled: false},
 		},
 		Dict: []Provider{
 			{ID: "dict-youdao", Category: CatDict, Kind: "youdao", Label: "有道词典", Enabled: true},

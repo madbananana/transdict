@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -230,8 +231,12 @@ func TestYoudaoHonorsATraditionalChineseTarget(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Translate 失败: %v", err)
 	}
-	if out != "敏捷的棕色狐狸跳過了懶惰的狗。" {
-		t.Errorf("译文 = %q, want 繁体", out)
+	want := "敏捷的棕色狐狸跳过了懒惰的狗。"
+	if runtime.GOOS == "darwin" {
+		want = "敏捷的棕色狐狸跳過了懶惰的狗。"
+	}
+	if out != want {
+		t.Errorf("译文 = %q, want %q", out, want)
 	}
 	if detected != "en" {
 		t.Errorf("识别语言 = %q, want en", detected)

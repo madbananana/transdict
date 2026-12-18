@@ -22,7 +22,7 @@ func presentOf(data []byte) func(string) bool {
 
 func TestMergeSeedsCategoriesAnOldFileLacks(t *testing.T) {
 	// The file a pre-dictionary build wrote: no dict or tts key at all.
-	data := []byte(`{"ocr":[{"id":"ocr-apple","kind":"apple","label":"苹果","enabled":true}],
+	data := []byte(`{"ocr":[{"id":"ocr-baidu","kind":"baidu","label":"百度通用文字识别","enabled":true}],
 		"translate":[{"id":"tr-google","kind":"google","label":"Google","enabled":true}],
 		"targetLang":"en"}`)
 	cfg := merge(mustDecode(t, data), presentOf(data))
@@ -35,7 +35,7 @@ func TestMergeSeedsCategoriesAnOldFileLacks(t *testing.T) {
 	}
 	// The stored row stays first; the services this build ships follow it, so an
 	// old file can see and enable what it never had.
-	if got := ids(cfg.OCR); len(got) != len(Default().OCR) || got[0] != "ocr-apple" {
+	if got := ids(cfg.OCR); len(got) != len(Default().OCR) || got[0] != "ocr-baidu" {
 		t.Errorf("文字识别 = %v, want the stored entry first, then the shipped services", got)
 	}
 	if cfg.TargetLang != "en" {

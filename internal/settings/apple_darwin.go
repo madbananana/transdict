@@ -13,6 +13,11 @@ func addAppleServices(c *Config) {
 		Label: "苹果词典", Enabled: true})
 	addFirst(&c.TTS, Provider{ID: "tts-apple", Category: CatTTS, Kind: "apple",
 		Label: "苹果朗读", Enabled: true})
+	// 苹果翻译 works offline on macOS once the pair's language pack is
+	// downloaded, so it is offered disabled rather than on: a query with a
+	// missing pack answers with an actionable error.
+	c.Translate = append(c.Translate, Provider{ID: "tr-apple", Category: CatTranslate, Kind: "apple",
+		Label: "苹果翻译", Enabled: false})
 
 	selectFirst(c, ContextMain, "dict-apple")
 	selectFirst(c, ContextClipboard, "dict-apple")
