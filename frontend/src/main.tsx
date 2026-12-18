@@ -1,9 +1,7 @@
 import ReactDOM from 'react-dom/client'
-// Stylesheet cascade: base -> legacy style.css (removed in Wave 2B) -> tokens
-// (override with WCAG AA verified tokens) -> primitives -> feature stylesheets.
-import './styles/base.css'
-import './style.css'
+// Stylesheet cascade: tokens -> base -> primitives -> feature stylesheets.
 import './styles/tokens.css'
+import './styles/base.css'
 import './styles/primitives.css'
 import './styles/panel.css'
 import './styles/result.css'

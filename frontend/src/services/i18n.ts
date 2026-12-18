@@ -778,6 +778,10 @@ const en: Record<string, string> = {
   'AI 改写': 'AI rewrite',
   '更多操作': 'More actions',
   '已保存': 'Saved',
+  '自定义 AI 指令，Enter 执行…': 'Custom AI prompt, press Enter…',
+  '切换模型': 'Switch model',
+  '保存': 'Save',
+  '翻译识别文本': 'Translate recognized text',
 }
 
 const requirementMap: Record<string, string> = {
