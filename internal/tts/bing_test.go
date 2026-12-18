@@ -94,6 +94,41 @@ func TestBingRefreshesAnExpiredTokenOnce(t *testing.T) {
 	}
 }
 
+func TestBingReusesCachedTokenAcrossInstances(t *testing.T) {
+	var pageLoads, posts int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/translator", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&pageLoads, 1)
+		issued := time.Now().UnixMilli()
+		fmt.Fprintf(w, `<html><script>IG:"IG-1",data-iid="translator.5029",
+var params_AbusePreventionHelper = [%d,"tok",3600000];</script></html>`, issued)
+	})
+	mux.HandleFunc("/tfettts", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&posts, 1)
+		w.Header().Set("Content-Type", "audio/mpeg")
+		_, _ = w.Write(testMP3)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// Two separate provider instances (as query.Engine builds per Speak call)
+	// must share the package-level token cache and only load /translator once.
+	b1 := newBingForTest(t, srv)
+	if _, err := b1.Speak(context.Background(), "hello", "en", false); err != nil {
+		t.Fatalf("first Speak: %v", err)
+	}
+	b2 := newBingForTest(t, srv)
+	if _, err := b2.Speak(context.Background(), "world", "en", false); err != nil {
+		t.Fatalf("second Speak: %v", err)
+	}
+	if atomic.LoadInt32(&pageLoads) != 1 {
+		t.Errorf("pageLoads = %d, want 1 (token cached across instances)", pageLoads)
+	}
+	if atomic.LoadInt32(&posts) != 2 {
+		t.Errorf("posts = %d, want 2", posts)
+	}
+}
+
 func TestBingSSMLPicksVoiceAndEscapes(t *testing.T) {
 	if got := bingSSML("a & b < c", "en", false); !strings.Contains(got, "en-US-JennyNeural") ||
 		!strings.Contains(got, "a &amp; b &lt; c") || !strings.Contains(got, "rate='-10%'") {

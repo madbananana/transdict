@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -32,7 +33,7 @@ const visionPrompt = "逐行提取图片中的所有文字，保持原始阅读�
 func init() {
 	Register(settings.ServiceType{
 		Kind: "vision", Name: "视觉大模型", Note: "任意 OpenAI 兼容接口，适合旋转/密集排版的截图",
-		Multi: true,
+		Multi: true, FetchModels: true,
 		Fields: []settings.Field{
 			{Key: settings.FieldBaseURL, Label: "接口地址", Placeholder: "https://api.openai.com/v1", Advanced: true},
 			{Key: settings.FieldAPIKey, Label: "API Key", Secret: true, Required: true},
@@ -57,6 +58,61 @@ func newVision(baseURL, apiKey, model string) *vision {
 
 func (v *vision) Label() string { return "视觉模型 · " + v.Model }
 
+// chatURL accepts both a base URL (.../v1) and a full .../chat/completions URL.
+func (v *vision) chatURL() string {
+	base := strings.TrimRight(v.BaseURL, "/")
+	if strings.HasSuffix(base, "/chat/completions") {
+		return base
+	}
+	return base + "/chat/completions"
+}
+
+// modelsURL resolves the sibling /models catalog regardless of whether BaseURL
+// ends with /chat/completions.
+func (v *vision) modelsURL() string {
+	base := strings.TrimSuffix(strings.TrimRight(v.BaseURL, "/"), "/chat/completions")
+	return base + "/models"
+}
+
+// ListModels reads the OpenAI-compatible /models catalog so SettingsService can
+// populate model choices for vision OCR providers.
+func (v *vision) ListModels(ctx context.Context) ([]string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, v.modelsURL(), nil)
+	if err != nil {
+		return nil, err
+	}
+	if v.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+v.APIKey)
+	}
+	resp, err := v.httpc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("获取模型列表 HTTP %d: %s", resp.StatusCode, snippet(raw))
+	}
+	var body struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return nil, errors.New("模型列表格式不符合预期")
+	}
+	models := make([]string, 0, len(body.Data))
+	for _, m := range body.Data {
+		if id := strings.TrimSpace(m.ID); id != "" {
+			models = append(models, id)
+		}
+	}
+	return models, nil
+}
+
 func (v *vision) Recognize(ctx context.Context, png []byte) ([]Block, error) {
 	body, _ := json.Marshal(map[string]any{
 		"model": v.Model,
@@ -77,7 +133,7 @@ func (v *vision) Recognize(ctx context.Context, png []byte) ([]Block, error) {
 		"temperature": 0,
 	})
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, v.BaseURL+"/chat/completions",
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, v.chatURL(),
 		bytes.NewReader(body))
 	if err != nil {
 		return nil, err

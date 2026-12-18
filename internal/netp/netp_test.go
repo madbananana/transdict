@@ -89,3 +89,25 @@ func TestCheckValidatesWithoutMovingTheTraffic(t *testing.T) {
 		t.Errorf("空值应当是「自动」: %v", err)
 	}
 }
+
+func TestLoopbackBypassesProxy(t *testing.T) {
+	restore(t)
+	if err := Apply("http://127.0.0.1:7890"); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{
+		"http://localhost:11434/api/chat",
+		"http://sub.localhost:8080/v1/chat/completions",
+		"http://127.0.0.1:11434/api/tags",
+		"http://127.0.0.2:8000/v1",
+		"http://[::1]:11434/api/chat",
+	} {
+		if got := proxyFor(t, target); got != nil {
+			t.Errorf("回环地址 %q 不应走代理，实际返回 %v", target, got)
+		}
+	}
+	// Non-loopback traffic must still use the configured proxy.
+	if got := proxyFor(t, "https://api.openai.com/v1/chat/completions"); got == nil || got.Host != "127.0.0.1:7890" {
+		t.Errorf("公网地址应走代理，实际 %v", got)
+	}
+}

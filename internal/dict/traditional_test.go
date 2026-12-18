@@ -24,8 +24,11 @@ func TestRunQueryConvertsDictionaryAnswersToTraditional(t *testing.T) {
 			Meanings: []string{"苹果；苹果树"},
 			Examples: []string{"这个苹果很甜。"},
 		}},
-		Web:      []WebDefinition{{Value: "苹果公司", Conts: []string{"科技公司"}}},
-		Examples: []Example{{Source: "An apple a day.", Translation: "一天一个苹果。"}},
+		Web:       []WebDefinition{{Value: "苹果公司", Conts: []string{"科技公司"}}},
+		Examples:  []Example{{Source: "An apple a day.", Translation: "一天一个苹果。"}},
+		Synonyms:  []Thesaurus{{Pos: "n.", Tran: "水果类", Words: []string{"红苹果"}}},
+		Phrases:   []Phrase{{Headword: "苹果树", Translation: "结苹果的树"}},
+		Etymology: "来自古英语词源，指代各类水果。",
 	}}
 
 	res := RunQuery(context.Background(), "stub", "Stub", p, "apple", "en", "zh-TW")
@@ -40,6 +43,21 @@ func TestRunQueryConvertsDictionaryAnswersToTraditional(t *testing.T) {
 	}
 	if got := res.Entries[0].Web[0].Value; got != "蘋果公司" {
 		t.Errorf("网络释义 = %q, want 繁体", got)
+	}
+	if got := res.Entries[0].Synonyms[0].Tran; got != "水果類" {
+		t.Errorf("同义词释义 = %q, want 繁体", got)
+	}
+	if got := res.Entries[0].Synonyms[0].Words[0]; got != "紅蘋果" {
+		t.Errorf("同义词词条 = %q, want 繁体", got)
+	}
+	if got := res.Entries[0].Phrases[0].Headword; got != "蘋果樹" {
+		t.Errorf("短语词头 = %q, want 繁体", got)
+	}
+	if got := res.Entries[0].Phrases[0].Translation; got != "結蘋果的樹" {
+		t.Errorf("短语译文 = %q, want 繁体", got)
+	}
+	if got := res.Entries[0].Etymology; got != "來自古英語詞源，指代各類水果。" {
+		t.Errorf("词源 = %q, want 繁体", got)
 	}
 
 	// A 简体 target keeps the service's own wording, which is what it answered.

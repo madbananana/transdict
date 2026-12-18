@@ -56,11 +56,12 @@ type openAI struct {
 	// on the service row.
 	FirstLang string
 
-	// override marks a call-specific instruction such as 润色, which beats the
-	// saved custom prompt for that one call.
+	// override marks a call-specific instruction such as 润色, which replaces
+	// the default system instruction and any saved custom prompt for that call.
 	override bool
 
-	httpc *http.Client
+	httpc   *http.Client
+	streamc *http.Client
 }
 
 func init() {
@@ -233,7 +234,8 @@ func newOpenAI(p settings.Provider) *openAI {
 		TaskSentence:   p.Get(settings.FieldSentence) != "0",
 		TaskDictionary: p.Get(settings.FieldDictionary) != "0",
 
-		httpc: netp.Client(120 * time.Second),
+		httpc:   netp.Client(120 * time.Second),
+		streamc: netp.StreamClient(),
 	}
 }
 
@@ -365,9 +367,16 @@ func (o *openAI) appendExtra(sb *strings.Builder) {
 	}
 }
 
-// messages is the chat body for one query: the custom prompt pair when 使用
-// 自定义 Prompt is on, otherwise the instruction for the query's task.
+// messages is the chat body for one query: an ad-hoc override instruction
+// replaces the system prompt directly; otherwise a saved custom prompt or the
+// built-in per-task instruction applies.
 func (o *openAI) messages(text, sourceLang, targetLang string) []map[string]string {
+	if o.override && strings.TrimSpace(o.Prompt) != "" {
+		return []map[string]string{
+			{"role": "system", "content": strings.TrimSpace(o.Prompt)},
+			{"role": "user", "content": text},
+		}
+	}
 	if o.CustomPrompt && !o.override {
 		user := strings.TrimSpace(o.expand(o.UserPrompt, text, sourceLang, targetLang))
 		if user == "" {
@@ -524,6 +533,7 @@ func (o *openAI) TranslateStream(ctx context.Context, text, sourceLang, targetLa
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 64<<10), 1<<20)
 	var answer strings.Builder
+	inThink := false
 	last := ""
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -537,7 +547,9 @@ func (o *openAI) TranslateStream(ctx context.Context, text, sourceLang, targetLa
 		var chunk struct {
 			Choices []struct {
 				Delta struct {
-					Content json.RawMessage `json:"content"`
+					Content          json.RawMessage `json:"content"`
+					ReasoningContent string          `json:"reasoning_content"`
+					Reasoning        string          `json:"reasoning"`
 				} `json:"delta"`
 			} `json:"choices"`
 			Error struct {
@@ -554,11 +566,23 @@ func (o *openAI) TranslateStream(ctx context.Context, text, sourceLang, targetLa
 		if len(chunk.Choices) == 0 {
 			continue
 		}
-		piece, err := contentText(chunk.Choices[0].Delta.Content)
-		if err != nil || piece == "" {
-			continue
+		delta := chunk.Choices[0].Delta
+		reason := firstNonEmptyStr(delta.ReasoningContent, delta.Reasoning)
+		if reason != "" && !o.HideThink {
+			if !inThink {
+				answer.WriteString("<think>")
+				inThink = true
+			}
+			answer.WriteString(reason)
 		}
-		answer.WriteString(piece)
+		piece, err := contentText(delta.Content)
+		if err == nil && piece != "" {
+			if inThink {
+				answer.WriteString("</think>\n")
+				inThink = false
+			}
+			answer.WriteString(piece)
+		}
 		if visible := o.visible(answer.String()); visible != last {
 			last = visible
 			if onText != nil {
@@ -568,6 +592,9 @@ func (o *openAI) TranslateStream(ctx context.Context, text, sourceLang, targetLa
 	}
 	if err := scanner.Err(); err != nil {
 		return "", "", err
+	}
+	if inThink {
+		answer.WriteString("</think>")
 	}
 	out := o.visible(answer.String())
 	if onText != nil {
@@ -617,7 +644,23 @@ func (o *openAI) post(ctx context.Context, text, sourceLang, targetLang string, 
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+o.APIKey)
+	if stream {
+		client := o.streamc
+		if client == nil {
+			client = netp.StreamClient()
+		}
+		return client.Do(req)
+	}
 	return o.httpc.Do(req)
+}
+
+func firstNonEmptyStr(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // visible applies 隐藏 <think> 标签内容 to a partial answer as well, so the tag
@@ -633,7 +676,9 @@ func (o *openAI) parseReply(raw []byte) (string, string, error) {
 	var payload struct {
 		Choices []struct {
 			Message struct {
-				Content json.RawMessage `json:"content"`
+				Content          json.RawMessage `json:"content"`
+				ReasoningContent string          `json:"reasoning_content"`
+				Reasoning        string          `json:"reasoning"`
 			} `json:"message"`
 		} `json:"choices"`
 		Error struct {
@@ -650,9 +695,19 @@ func (o *openAI) parseReply(raw []byte) (string, string, error) {
 		return "", "", fmt.Errorf("AI 翻译返回空结果: %s", truncate(string(raw)))
 	}
 
-	out, err := contentText(payload.Choices[0].Message.Content)
+	msg := payload.Choices[0].Message
+	out, err := contentText(msg.Content)
 	if err != nil {
 		return "", "", err
+	}
+	if !o.HideThink {
+		if reason := firstNonEmptyStr(msg.ReasoningContent, msg.Reasoning); reason != "" {
+			if out != "" {
+				out = "<think>" + reason + "</think>\n" + out
+			} else {
+				out = "<think>" + reason + "</think>"
+			}
+		}
 	}
 	return strings.TrimSpace(o.visible(out)), "", nil
 }

@@ -597,6 +597,59 @@ func TestMDXCacheInvalidatesOnEdit(t *testing.T) {
 	if _, _, err := second.lookup("peer"); err != nil {
 		t.Errorf("改写后的新词应可查到: %v", err)
 	}
+
+	// Verify stale mtime entries were replaced in place (no duplicate key leak for path).
+	mdictCacheMu.Lock()
+	entry, ok := mdictCache[path]
+	mdictCacheMu.Unlock()
+	if !ok || entry.file != second {
+		t.Errorf("缓存应按路径原地替换，避免残留旧 mtime 键")
+	}
+}
+
+func TestMDXCacheDoesNotStickErrorsAndCapsDecompression(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "transient.mdx")
+	// Write corrupt bytes first; cachedMDX must fail WITHOUT caching the error.
+	if err := os.WriteFile(path, []byte("not-an-mdx"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cachedMDX(path); err == nil {
+		t.Fatal("损坏文件应返回错误")
+	}
+	// Replace with valid MDX keeping the exact same mtime -> must still succeed!
+	info, _ := os.Stat(path)
+	b := newMDXBuilder(t, false)
+	b.add("recover", "<p>恢复成功</p>")
+	if err := os.WriteFile(path, b.build(2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(path, info.ModTime(), info.ModTime())
+	parsed, err := cachedMDX(path)
+	if err != nil {
+		t.Fatalf("修复文件后仍命中了旧错误缓存: %v", err)
+	}
+	if _, _, err := parsed.lookup("recover"); err != nil {
+		t.Errorf("恢复后查询失败: %v", err)
+	}
+
+	// Decompression cap must reject oversized zlib blocks cleanly.
+	oldMax := mdxMaxBlockBytes
+	mdxMaxBlockBytes = 1024
+	t.Cleanup(func() { mdxMaxBlockBytes = oldMax })
+
+	var compressed bytes.Buffer
+	zw := zlib.NewWriter(&compressed)
+	_, _ = zw.Write(bytes.Repeat([]byte("A"), 2048))
+	_ = zw.Close()
+	raw := make([]byte, 8+compressed.Len())
+	binary.LittleEndian.PutUint32(raw[0:4], mdxCompressZlib)
+	copy(raw[8:], compressed.Bytes())
+
+	m := &mdxFile{path: "bomb.mdx"}
+	if _, err := m.decompressBlock(raw); err == nil || !strings.Contains(err.Error(), "大小上限") {
+		t.Errorf("超限解压块未触发保护: err=%v", err)
+	}
 }
 
 func TestStripHTMLTags(t *testing.T) {

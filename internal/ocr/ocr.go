@@ -43,6 +43,12 @@ type Provider interface {
 	Recognize(ctx context.Context, png []byte) ([]Block, error)
 }
 
+// ModelLister is implemented by OCR providers backed by an LLM/vision catalog
+// (e.g. vision) so SettingsService.FetchModels can list remote models for them.
+type ModelLister interface {
+	ListModels(ctx context.Context) ([]string, error)
+}
+
 // RunQuery times a single provider and normalizes failure into Outcome.
 func RunQuery(ctx context.Context, name, label string, p Provider, img []byte) Outcome {
 	start := time.Now()

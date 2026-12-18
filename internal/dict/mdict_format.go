@@ -414,6 +414,10 @@ func (m *mdxFile) readRecord(start, limit int64) (string, error) {
 	return "", errMDXNotFound
 }
 
+// mdxMaxBlockBytes caps single-block zlib decompression at 64 MiB to protect
+// against memory bombs in corrupt or untrusted MDX files.
+var mdxMaxBlockBytes int64 = 64 << 20
+
 // decompressBlock strips the 8-byte block prefix and inflates the payload.
 func (m *mdxFile) decompressBlock(raw []byte) ([]byte, error) {
 	if len(raw) < 8 {
@@ -423,6 +427,9 @@ func (m *mdxFile) decompressBlock(raw []byte) ([]byte, error) {
 	payload := raw[8:]
 	switch kind {
 	case mdxCompressPlain:
+		if int64(len(payload)) > mdxMaxBlockBytes {
+			return nil, fmt.Errorf("MDX 数据块超过大小上限：%s", clip(pathBase(m.path), 40))
+		}
 		return payload, nil
 	case mdxCompressZlib:
 		reader, err := zlib.NewReader(bytes.NewReader(payload))
@@ -430,9 +437,12 @@ func (m *mdxFile) decompressBlock(raw []byte) ([]byte, error) {
 			return nil, fmt.Errorf("MDX 数据块解压失败（zlib）：%s", clip(pathBase(m.path), 40))
 		}
 		defer reader.Close()
-		plain, err := io.ReadAll(io.LimitReader(reader, 1<<30))
+		plain, err := io.ReadAll(io.LimitReader(reader, mdxMaxBlockBytes+1))
 		if err != nil {
 			return nil, fmt.Errorf("MDX 数据块解压中断：%s", clip(pathBase(m.path), 40))
+		}
+		if int64(len(plain)) > mdxMaxBlockBytes {
+			return nil, fmt.Errorf("MDX 数据块超过大小上限：%s", clip(pathBase(m.path), 40))
 		}
 		return plain, nil
 	case mdxCompressLZO:

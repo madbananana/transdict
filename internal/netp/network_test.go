@@ -80,3 +80,115 @@ func TestReasonNamesAClientTimeout(t *testing.T) {
 		t.Fatalf("Reason(%v) = %q，期望超时文案", err, got)
 	}
 }
+
+func TestStreamClientAllowsLongBodyButBoundsHeaders(t *testing.T) {
+	defer SetTimeout(0)
+	SetTimeout(0)
+
+	c := StreamClient()
+	if c.Timeout != 0 {
+		t.Fatalf("StreamClient.Timeout = %v, want 0", c.Timeout)
+	}
+
+	// Fast headers followed by slow streaming body exceeding header timeout must succeed.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		time.Sleep(60 * time.Millisecond)
+		_, _ = w.Write([]byte("data: ok\n\n"))
+	}))
+	defer srv.Close()
+
+	stream := StreamClientWithHeaderTimeout(30 * time.Millisecond)
+	resp, err := stream.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("streaming body unexpectedly failed: %v", err)
+	}
+	resp.Body.Close()
+
+	// Hanging before headers must fail with header timeout.
+	hang := make(chan struct{})
+	slowHdr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-hang
+	}))
+	defer func() {
+		close(hang)
+		slowHdr.Close()
+	}()
+	_, err = StreamClientWithHeaderTimeout(25 * time.Millisecond).Get(slowHdr.URL)
+	if err == nil {
+		t.Fatal("expected ResponseHeaderTimeout error")
+	}
+	if got := Reason(err); got != "服务响应超时" {
+		t.Fatalf("Reason(%v) = %q, want 服务响应超时", err, got)
+	}
+}
+
+func TestReasonRedactsSecretsInURLsAndHeaders(t *testing.T) {
+	cases := []struct {
+		name     string
+		err      error
+		leaked   []string
+		retained string
+	}{
+		{
+			name: "url query key and access_token",
+			err: errors.New(
+				`Post "https://generativelanguage.googleapis.com/v1beta/models/gemini:generateContent?key=AIzaSecret123&access_token=tok_xyz&lang=zh": dial tcp refused`,
+			),
+			leaked:   []string{"AIzaSecret123", "tok_xyz"},
+			retained: "lang=zh",
+		},
+		{
+			name:     "bearer and deepl tokens",
+			err:      errors.New("auth failed: Authorization: Bearer sk-live-99999 and DeepL-Auth-Key dl-secret:fx"),
+			leaked:   []string{"sk-live-99999", "dl-secret:fx"},
+			retained: "[REDACTED]",
+		},
+		{
+			name:     "api_key apikey secret auth_key token",
+			err:      errors.New("GET https://example.com/x?api_key=aaa&apikey=bbb&secret=ccc&auth_key=ddd&token=eee failed"),
+			leaked:   []string{"aaa", "bbb", "ccc", "ddd", "eee"},
+			retained: "https://example.com/x?",
+		},
+		{
+			name:     "proxy credentials",
+			err:      errors.New("proxyconnect tcp: http://alice:hunter2@127.0.0.1:7890: refused"),
+			leaked:   []string{"hunter2"},
+			retained: "127.0.0.1:7890",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Reason(tc.err)
+			for _, secret := range tc.leaked {
+				if contains(got, secret) {
+					t.Errorf("Reason leaked %q in %q", secret, got)
+				}
+			}
+			if !contains(got, tc.retained) {
+				t.Errorf("Reason(%v) = %q, expected to retain %q", tc.err, got, tc.retained)
+			}
+		})
+	}
+
+	if got := RedactURL("https://example.com/api?key=secret&q=hello&access_token=abc"); contains(got, "secret") || contains(got, "abc") || !contains(got, "q=hello") {
+		t.Errorf("RedactURL = %q", got)
+	}
+}
+
+func contains(s, sub string) bool {
+	return len(sub) == 0 || (len(s) >= len(sub) && indexString(s, sub) >= 0)
+}
+
+func indexString(s, sub string) int {
+	for i := 0; i <= len(s)-len(sub); i++ {
+		if s[i:i+len(sub)] == sub {
+			return i
+		}
+	}
+	return -1
+}

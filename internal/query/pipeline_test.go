@@ -462,7 +462,9 @@ func TestScreenshotReportsTextBeforeTranslations(t *testing.T) {
 // A text request has its source already, so the first partial it sends is a
 // finished translation rather than an empty sketch.
 func TestTextQueryStreamsFinishedTranslations(t *testing.T) {
-	e := fixture(t, pipelineConfig(map[string][]string{settings.ContextMain: {"tr"}}))
+	cfg := pipelineConfig(map[string][]string{settings.ContextMain: {"tr"}})
+	cfg.Dict = nil
+	e := fixture(t, cfg)
 	var partials []*Response
 	res := e.RunPartial(context.Background(), Request{
 		Context: settings.ContextMain, Mode: "input", Text: "hello",
@@ -753,4 +755,240 @@ func TestPromptRunsTheInstructionOnTheTranslator(t *testing.T) {
 	if len(res.Translate) != 1 || res.Translate[0].Text != "润色:hello" {
 		t.Fatalf("润色结果 = %+v, want 一条带指令的译文", res.Translate)
 	}
+}
+
+type countingPrompted struct {
+	prompt  string
+	calls   *int
+	mu      *sync.Mutex
+	seenSrc *string
+}
+
+func (countingPrompted) Label() string { return "计数润色" }
+func (c countingPrompted) WithPrompt(prompt string) translate.Provider {
+	c.prompt = prompt
+	return c
+}
+func (c countingPrompted) Translate(_ context.Context, text, src, _ string) (string, string, error) {
+	c.mu.Lock()
+	*c.calls++
+	if c.seenSrc != nil {
+		*c.seenSrc = src
+	}
+	c.mu.Unlock()
+	return c.prompt + ":" + text, src, nil
+}
+
+// Regression test for P0-1: req.Prompt must invoke the provider ONCE (with the
+// prompt override applied) and construct the provider ONCE per query.
+func TestPromptInvokesProviderAndFactoryOnce(t *testing.T) {
+	var mu sync.Mutex
+	factoryCalls, translateCalls := 0, 0
+	translate.Register(settings.ServiceType{Kind: "test-prompt-once", Name: "单次润色"},
+		func(settings.Provider) (translate.Provider, error) {
+			mu.Lock()
+			factoryCalls++
+			mu.Unlock()
+			return countingPrompted{calls: &translateCalls, mu: &mu}, nil
+		})
+
+	cfg := pipelineConfig(map[string][]string{settings.ContextTranslation: {"p1"}})
+	cfg.Translate = []settings.Provider{enabled("p1", settings.CatTranslate, "test-prompt-once")}
+	e := fixture(t, cfg)
+
+	res := e.Run(context.Background(), Request{
+		Context: settings.ContextTranslation, Mode: "prompt", Text: "hello", Prompt: "总结",
+	})
+	if len(res.Translate) != 1 || res.Translate[0].Text != "总结:hello" {
+		t.Fatalf("结果 = %+v, want 总结:hello", res.Translate)
+	}
+	if factoryCalls != 1 {
+		t.Errorf("translate.New 被调用 %d 次, want 1", factoryCalls)
+	}
+	if translateCalls != 1 {
+		t.Errorf("Translate 被调用 %d 次, want 1", translateCalls)
+	}
+}
+
+type gatedStream struct {
+	release <-chan struct{}
+}
+
+func (gatedStream) Label() string { return "等待流式" }
+func (g gatedStream) Translate(ctx context.Context, text, src, dst string) (string, string, error) {
+	return g.TranslateStream(ctx, text, src, dst, nil)
+}
+func (g gatedStream) TranslateStream(ctx context.Context, text, _, _ string, onText func(string)) (string, string, error) {
+	select {
+	case <-g.release:
+	case <-ctx.Done():
+		return "", "", ctx.Err()
+	}
+	if onText != nil {
+		onText("译")
+	}
+	return "译:" + text, "en", nil
+}
+
+// Fast dictionary results must surface in partial snapshots immediately without
+// waiting for slow LLM translators, and stay present across subsequent partials.
+func TestDictionaryAppearsInPartialBeforeSlowTranslator(t *testing.T) {
+	release := make(chan struct{})
+	translate.Register(settings.ServiceType{Kind: "test-gated-stream", Name: "慢流式"},
+		func(settings.Provider) (translate.Provider, error) { return gatedStream{release: release}, nil })
+
+	cfg := pipelineConfig(map[string][]string{settings.ContextMain: {"dict", "tr"}})
+	cfg.Translate = []settings.Provider{enabled("tr", settings.CatTranslate, "test-gated-stream")}
+	e := fixture(t, cfg)
+
+	dictSeenBeforeRelease := false
+	var sawDictInStream bool
+	var mu sync.Mutex
+	var releaseOnce sync.Once
+	res := e.RunPartial(context.Background(), Request{
+		Context: settings.ContextMain, Mode: "input", Text: "hello",
+	}, func(p *Response) {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(p.Dict) == 1 && len(p.Translate) == 1 && p.Translate[0].Pending {
+			dictSeenBeforeRelease = true
+			releaseOnce.Do(func() { close(release) })
+		}
+		if len(p.Translate) == 1 && !p.Translate[0].Pending && len(p.Dict) == 1 {
+			sawDictInStream = true
+		}
+	})
+	releaseOnce.Do(func() { close(release) })
+
+	if !dictSeenBeforeRelease {
+		t.Fatal("慢翻译完成前未收到包含词典结果的 partial 快照")
+	}
+	if !sawDictInStream {
+		t.Error("后续翻译 partial 快照丢失了已完成的词典结果")
+	}
+	if len(res.Dict) != 1 || len(res.Translate) != 1 || res.Translate[0].Text != "译:hello" {
+		t.Fatalf("最终结果异常: %+v", res)
+	}
+}
+
+func TestRetryPreservesSourceLangAndSupportsStop(t *testing.T) {
+	var mu sync.Mutex
+	calls := 0
+	seenSrc := ""
+	translate.Register(settings.ServiceType{Kind: "test-retry-src", Name: "重试语种"},
+		func(settings.Provider) (translate.Provider, error) {
+			return countingPrompted{calls: &calls, mu: &mu, seenSrc: &seenSrc}, nil
+		})
+
+	cfg := pipelineConfig(map[string][]string{settings.ContextMain: {"rsrc", "halt"}})
+	cfg.SourceLang = "auto"
+	cfg.Translate = []settings.Provider{
+		enabled("rsrc", settings.CatTranslate, "test-retry-src"),
+		enabled("halt", settings.CatTranslate, "test-halt"),
+	}
+	e := fixture(t, cfg)
+
+	base := &Response{
+		ID:         "q-1",
+		Context:    settings.ContextMain,
+		Mode:       "input",
+		SourceText: "bonjour",
+		SourceLang: "fr",
+		TargetLang: "zh-CN",
+		Translate:  []translate.Result{{Provider: "rsrc", Label: "重试语种", Error: "old"}},
+	}
+	retried := e.Retry(context.Background(), base, "rsrc")
+	if seenSrc != "fr" {
+		t.Errorf("Retry 传入的 sourceLang = %q, want fr（应保留 base.SourceLang）", seenSrc)
+	}
+	if len(retried.Translate) != 1 || retried.Translate[0].Error != "" {
+		t.Errorf("Retry 结果 = %+v", retried.Translate)
+	}
+
+	// RetryPartial on a streaming provider must stream and obey StopTranslate.
+	arrived := make(chan struct{})
+	var once sync.Once
+	done := make(chan *Response, 1)
+	go func() {
+		done <- e.RetryPartial(context.Background(), base, "halt", func(p *Response) {
+			for _, tr := range p.Translate {
+				if tr.Provider == "halt" && tr.Text == "半" && tr.Streaming {
+					once.Do(func() { close(arrived) })
+				}
+			}
+		})
+	}()
+	select {
+	case <-arrived:
+	case <-time.After(2 * time.Second):
+		t.Fatal("RetryPartial 未推送流式增量")
+	}
+	if !e.StopTranslate(settings.ContextMain, "halt") {
+		t.Fatal("RetryPartial 进行中应支持 StopTranslate")
+	}
+	select {
+	case stopped := <-done:
+		found := false
+		for _, tr := range stopped.Translate {
+			if tr.Provider == "halt" {
+				found = true
+				if tr.Text != "半" || tr.Error != "" {
+					t.Errorf("停止后结果异常: %+v", tr)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("结果中未找到 halt 行: %+v", stopped.Translate)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("StopTranslate 后 RetryPartial 未返回")
+	}
+}
+
+type ocrSentence struct{}
+
+func (ocrSentence) Label() string { return "长句识别" }
+func (ocrSentence) Recognize(_ context.Context, _ []byte) ([]ocr.Block, error) {
+	return []ocr.Block{{Text: "The quick brown fox jumps over the lazy dog."}}, nil
+}
+
+func TestRetryOCRSkipsDictForSentencesAndPreservesSourceLang(t *testing.T) {
+	var gotOCRLang string
+	ocr.Register(settings.ServiceType{Kind: "test-ocr-sentence", Name: "长句识别"},
+		func(settings.Provider) (ocr.Provider, error) {
+			return ocrLangCapture{out: "The quick brown fox jumps over the lazy dog.", got: &gotOCRLang}, nil
+		})
+
+	cfg := pipelineConfig(map[string][]string{settings.ContextMain: {"ocr-s", "tr", "dict"}})
+	cfg.OCR = []settings.Provider{enabled("ocr-s", settings.CatOCR, "test-ocr-sentence")}
+	e := fixture(t, cfg)
+
+	base := &Response{
+		ID:         "ocr-1",
+		Context:    settings.ContextMain,
+		Mode:       "screenshot",
+		SourceLang: "en",
+		TargetLang: "zh-CN",
+	}
+	res := e.RetryOCR(context.Background(), base, "ocr-s", []byte("png"))
+	if gotOCRLang != "en" {
+		t.Errorf("RetryOCR 传入 OCR 的语种 = %q, want en", gotOCRLang)
+	}
+	if len(res.Translate) != 1 {
+		t.Fatalf("RetryOCR 译文 = %+v, want 1 条", res.Translate)
+	}
+	if len(res.Dict) != 0 {
+		t.Errorf("长句 RetryOCR 不应查词典，实际得到 %d 条", len(res.Dict))
+	}
+}
+
+type ocrLangCapture struct {
+	out string
+	got *string
+}
+
+func (ocrLangCapture) Label() string { return "语种识别" }
+func (c ocrLangCapture) Recognize(ctx context.Context, _ []byte) ([]ocr.Block, error) {
+	*c.got = ocr.LangFromContext(ctx)
+	return []ocr.Block{{Text: c.out}}, nil
 }

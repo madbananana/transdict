@@ -1,6 +1,7 @@
 package translate
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -15,16 +16,18 @@ import (
 	"transdict/internal/settings"
 )
 
-// Gemini talks to Google's generateContent endpoint. The key travels as a
-// query parameter because that is what the REST surface documents; the
-// x-goog-api-key header is accepted too but older proxies ignore it.
+// Gemini talks to Google's generateContent / streamGenerateContent endpoints.
+// The API key travels in the x-goog-api-key header rather than a URL query
+// parameter so network errors and logs can never leak credentials.
 type gemini struct {
-	BaseURL string
-	APIKey  string
-	Model   string
-	Prompt  string
+	BaseURL  string
+	APIKey   string
+	Model    string
+	Prompt   string
+	override bool
 
-	httpc *http.Client
+	httpc   *http.Client
+	streamc *http.Client
 }
 
 // Defaults are vars so a test can repoint the adapter at an httptest server
@@ -70,21 +73,25 @@ func newGemini(baseURL, apiKey, model, prompt string) *gemini {
 		Model:   model,
 		Prompt:  prompt,
 		httpc:   netp.Client(120 * time.Second),
+		streamc: netp.StreamClient(),
 	}
 }
 
 func (g *gemini) Label() string { return "Gemini · " + g.Model }
 
-// WithPrompt carries the ad-hoc 润色/总结 instruction for a single call. The
-// saved 附加指令 is dropped on purpose: two instructions in one system turn
-// make the model merge them badly.
+// WithPrompt carries the ad-hoc 润色/总结 instruction for a single call,
+// replacing the default translation system prompt instead of prepending it.
 func (g *gemini) WithPrompt(prompt string) Provider {
 	clone := *g
 	clone.Prompt = prompt
+	clone.override = true
 	return &clone
 }
 
 func (g *gemini) systemPrompt(targetLang string) string {
+	if g.override && strings.TrimSpace(g.Prompt) != "" {
+		return strings.TrimSpace(g.Prompt)
+	}
 	sb := strings.Builder{}
 	sb.WriteString("你是资深译者。把用户给出的文本翻译成")
 	sb.WriteString(LanguageName(targetLang))
@@ -96,15 +103,19 @@ func (g *gemini) systemPrompt(targetLang string) string {
 	return sb.String()
 }
 
-// endpoint puts the model in the path and the key in the query, both escaped:
-// model ids contain dots and slashes that must not be reinterpreted.
+// endpoint puts the escaped model id in the path without leaking APIKey into
+// the query string.
 func (g *gemini) endpoint() string {
-	u := fmt.Sprintf("%s/%s/models/%s:generateContent",
+	return fmt.Sprintf("%s/%s/models/%s:generateContent",
 		g.BaseURL, geminiAPIVersion, url.PathEscape(g.Model))
-	return u + "?key=" + url.QueryEscape(g.APIKey)
 }
 
-func (g *gemini) Translate(ctx context.Context, text, sourceLang, targetLang string) (string, string, error) {
+func (g *gemini) streamEndpoint() string {
+	return fmt.Sprintf("%s/%s/models/%s:streamGenerateContent?alt=sse",
+		g.BaseURL, geminiAPIVersion, url.PathEscape(g.Model))
+}
+
+func (g *gemini) buildRequest(ctx context.Context, endpoint, text, targetLang string) (*http.Request, error) {
 	body, err := json.Marshal(map[string]any{
 		"systemInstruction": map[string]any{
 			"parts": []map[string]string{{"text": g.systemPrompt(targetLang)}},
@@ -120,15 +131,24 @@ func (g *gemini) Translate(ctx context.Context, text, sourceLang, targetLang str
 		},
 	})
 	if err != nil {
-		return "", "", err
+		return nil, err
 	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if g.APIKey != "" {
+		req.Header.Set("x-goog-api-key", g.APIKey)
+	}
+	return req, nil
+}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.endpoint(), bytes.NewReader(body))
+func (g *gemini) Translate(ctx context.Context, text, sourceLang, targetLang string) (string, string, error) {
+	req, err := g.buildRequest(ctx, g.endpoint(), text, targetLang)
 	if err != nil {
 		return "", "", err
 	}
-	req.Header.Set("Content-Type", "application/json")
-
 	resp, err := g.httpc.Do(req)
 	if err != nil {
 		return "", "", err
@@ -139,29 +159,130 @@ func (g *gemini) Translate(ctx context.Context, text, sourceLang, targetLang str
 	if err != nil {
 		return "", "", err
 	}
-
-	// Status first: an error page need not be JSON, so the envelope is only
-	// decoded best-effort to recover Google's message.
 	if resp.StatusCode != http.StatusOK {
-		var errOnly struct {
-			Error geminiErrBody `json:"error"`
+		return "", "", geminiHTTPError(resp.StatusCode, raw)
+	}
+	return parseGeminiPayload(raw)
+}
+
+// TranslateStream streams tokens from streamGenerateContent?alt=sse and falls
+// back cleanly when a proxy replies with a single JSON document instead of SSE.
+func (g *gemini) TranslateStream(ctx context.Context, text, sourceLang, targetLang string,
+	onText func(string)) (string, string, error) {
+	req, err := g.buildRequest(ctx, g.streamEndpoint(), text, targetLang)
+	if err != nil {
+		return "", "", err
+	}
+	client := g.streamc
+	if client == nil {
+		client = netp.StreamClient()
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", "", err
+	}
+	defer resp.Body.Close()
+
+	if !strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		if err != nil {
+			return "", "", err
 		}
-		_ = json.Unmarshal(raw, &errOnly)
-		return "", "", fmt.Errorf("Gemini HTTP %d: %s", resp.StatusCode, geminiErrText(errOnly.Error, raw))
+		if resp.StatusCode != http.StatusOK {
+			return "", "", geminiHTTPError(resp.StatusCode, raw)
+		}
+		out, detected, err := parseGeminiPayload(raw)
+		if out != "" && onText != nil {
+			onText(out)
+		}
+		return out, detected, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+		return "", "", geminiHTTPError(resp.StatusCode, raw)
 	}
 
-	var payload struct {
-		Candidates []struct {
-			Content struct {
-				Parts json.RawMessage `json:"parts"`
-			} `json:"content"`
-			FinishReason string `json:"finishReason"`
-			BlockReason  string `json:"blockReason"`
-		} `json:"candidates"`
-		PromptFeedback struct {
-			BlockReason string `json:"blockReason"`
-		} `json:"promptFeedback"`
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 64<<10), 1<<20)
+	var answer strings.Builder
+	var lastFinish, lastBlock, promptBlock string
+
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "" || data == "[DONE]" {
+			continue
+		}
+		var chunk geminiPayload
+		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			continue
+		}
+		if chunk.Error.Message != "" {
+			return "", "", fmt.Errorf("Gemini: %s", geminiErrText(chunk.Error, []byte(data)))
+		}
+		if chunk.PromptFeedback.BlockReason != "" {
+			promptBlock = chunk.PromptFeedback.BlockReason
+		}
+		if len(chunk.Candidates) == 0 {
+			continue
+		}
+		cand := chunk.Candidates[0]
+		if cand.BlockReason != "" {
+			lastBlock = cand.BlockReason
+		}
+		if cand.FinishReason != "" {
+			lastFinish = cand.FinishReason
+		}
+		piece, err := contentText(cand.Content.Parts)
+		if err != nil || piece == "" {
+			continue
+		}
+		answer.WriteString(piece)
+		if onText != nil {
+			onText(answer.String())
+		}
 	}
+	if err := scanner.Err(); err != nil {
+		return "", "", err
+	}
+	if promptBlock != "" {
+		return "", "", fmt.Errorf("Gemini 拒绝了这段文本（%s）", promptBlock)
+	}
+	if lastBlock != "" {
+		return "", "", fmt.Errorf("Gemini 结果被安全策略拦截（%s）", lastBlock)
+	}
+	out := strings.TrimSpace(answer.String())
+	if out == "" {
+		return "", "", fmt.Errorf("Gemini 未给出译文（finishReason=%s）", geminiFinish(lastFinish))
+	}
+	if lastFinish == "MAX_TOKENS" {
+		return out, "", fmt.Errorf("Gemini 译文因长度上限被截断，请换用更大 maxOutputTokens 的模型或缩短原文")
+	}
+	if lastFinish != "" && lastFinish != "STOP" {
+		return out, "", fmt.Errorf("Gemini 译文不完整（finishReason=%s）", lastFinish)
+	}
+	return out, "", nil
+}
+
+type geminiPayload struct {
+	Candidates []struct {
+		Content struct {
+			Parts json.RawMessage `json:"parts"`
+		} `json:"content"`
+		FinishReason string `json:"finishReason"`
+		BlockReason  string `json:"blockReason"`
+	} `json:"candidates"`
+	PromptFeedback struct {
+		BlockReason string `json:"blockReason"`
+	} `json:"promptFeedback"`
+	Error geminiErrBody `json:"error"`
+}
+
+func parseGeminiPayload(raw []byte) (string, string, error) {
+	var payload geminiPayload
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return "", "", fmt.Errorf("Gemini 响应解析失败: %s", truncate(string(raw)))
 	}
@@ -193,6 +314,14 @@ func (g *gemini) Translate(ctx context.Context, text, sourceLang, targetLang str
 		return out, "", fmt.Errorf("Gemini 译文不完整（finishReason=%s）", cand.FinishReason)
 	}
 	return out, "", nil
+}
+
+func geminiHTTPError(status int, raw []byte) error {
+	var errOnly struct {
+		Error geminiErrBody `json:"error"`
+	}
+	_ = json.Unmarshal(raw, &errOnly)
+	return fmt.Errorf("Gemini HTTP %d: %s", status, geminiErrText(errOnly.Error, raw))
 }
 
 // geminiErrBody is the error envelope Google returns for a rejected call.

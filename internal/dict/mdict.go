@@ -183,14 +183,26 @@ func (m *mdict) dictionaries() ([]string, error) {
 	return out, nil
 }
 
-// mdxCached is the parsed index per file, keyed by path plus modification time
-// so an edited or replaced dictionary is picked up without a restart.
+// mdictCache stores parsed MDX indexes keyed by canonical file path so an
+// updated file replaces its previous mtime entry in place. Disk I/O happens
+// outside the lock via singleflight coalescing, transient parse errors are
+// never cached permanently, and the cache is bounded by LRU eviction.
+const mdictCacheMax = 16
+
 var (
-	mdictCacheMu = sync.RWMutex{}
-	mdictCache   = map[string]mdxCached{}
+	mdictCacheMu  sync.Mutex
+	mdictCache    = map[string]mdxCached{}
+	mdictInflight = map[string]*mdxLoad{}
 )
 
 type mdxCached struct {
+	file     *mdxFile
+	mtime    time.Time
+	lastUsed time.Time
+}
+
+type mdxLoad struct {
+	done chan struct{}
 	file *mdxFile
 	err  error
 }
@@ -200,23 +212,57 @@ func cachedMDX(path string) (*mdxFile, error) {
 	if err != nil {
 		return nil, err
 	}
-	key := path + "\x00" + info.ModTime().Format(time.RFC3339Nano)
-
-	mdictCacheMu.RLock()
-	cached, ok := mdictCache[key]
-	mdictCacheMu.RUnlock()
-	if ok {
-		return cached.file, cached.err
-	}
+	mtime := info.ModTime()
+	flightKey := path + "\x00" + mtime.Format(time.RFC3339Nano)
 
 	mdictCacheMu.Lock()
-	defer mdictCacheMu.Unlock()
-	if cached, ok := mdictCache[key]; ok {
-		return cached.file, cached.err
+	if cached, ok := mdictCache[path]; ok && cached.mtime.Equal(mtime) {
+		cached.lastUsed = time.Now()
+		mdictCache[path] = cached
+		mdictCacheMu.Unlock()
+		return cached.file, nil
 	}
+	if call, ok := mdictInflight[flightKey]; ok {
+		mdictCacheMu.Unlock()
+		<-call.done
+		return call.file, call.err
+	}
+	call := &mdxLoad{done: make(chan struct{})}
+	mdictInflight[flightKey] = call
+	mdictCacheMu.Unlock()
+
 	parsed, parseErr := openMDX(path)
-	mdictCache[key] = mdxCached{file: parsed, err: parseErr}
+	call.file, call.err = parsed, parseErr
+
+	mdictCacheMu.Lock()
+	delete(mdictInflight, flightKey)
+	if parseErr == nil {
+		if _, exists := mdictCache[path]; !exists && len(mdictCache) >= mdictCacheMax {
+			evictOldestMDXLocked()
+		}
+		mdictCache[path] = mdxCached{
+			file:     parsed,
+			mtime:    mtime,
+			lastUsed: time.Now(),
+		}
+	}
+	mdictCacheMu.Unlock()
+	close(call.done)
 	return parsed, parseErr
+}
+
+func evictOldestMDXLocked() {
+	var oldestKey string
+	var oldestTime time.Time
+	for k, v := range mdictCache {
+		if oldestKey == "" || v.lastUsed.Before(oldestTime) {
+			oldestKey = k
+			oldestTime = v.lastUsed
+		}
+	}
+	if oldestKey != "" {
+		delete(mdictCache, oldestKey)
+	}
 }
 
 // mdxSidecarTitle reads the metadata file some builders ship next to a

@@ -381,8 +381,76 @@ func TestOpenAIAdHocPromptBeatsCustomPrompt(t *testing.T) {
 		t.Fatalf("Translate: %v", err)
 	}
 	system := messages[0]["content"]
-	if !strings.Contains(system, "润色成更地道的英文") || strings.Contains(system, "自定义系统提示") {
-		t.Errorf("system = %q, want 润色指令且不含自定义提示", system)
+	if system != "润色成更地道的英文" {
+		t.Errorf("system = %q, want 直接替换为润色指令且不包裹翻译/句子分析模板", system)
+	}
+}
+
+func TestOpenAIReasoningContentHandling(t *testing.T) {
+	// Streaming with separate reasoning_content field (DeepSeek-R1 style).
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"分析\"}}]}\n\n")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"一下\"}}]}\n\n")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	// HideThink=1 drops reasoning_content completely.
+	hidden := openAIFor(srv.URL, map[string]string{settings.FieldHideThink: "1"})
+	var hiddenPartials []string
+	out, _, err := hidden.TranslateStream(context.Background(), "hello", "en", "zh-CN", func(s string) {
+		hiddenPartials = append(hiddenPartials, s)
+	})
+	if err != nil {
+		t.Fatalf("hidden stream: %v", err)
+	}
+	if out != "你好" {
+		t.Errorf("hidden out = %q, want 你好", out)
+	}
+	for _, p := range hiddenPartials {
+		if strings.Contains(p, "分析") {
+			t.Errorf("HideThink 开启时不应推送 reasoning_content: %q", p)
+		}
+	}
+
+	// HideThink off wraps reasoning_content consistently in <think>...</think>.
+	shown := openAIFor(srv.URL, nil)
+	out, _, err = shown.TranslateStream(context.Background(), "hello", "en", "zh-CN", nil)
+	if err != nil {
+		t.Fatalf("shown stream: %v", err)
+	}
+	if out != "<think>分析一下</think>\n你好" {
+		t.Errorf("shown out = %q, want <think>分析一下</think>\\n你好", out)
+	}
+
+	// Non-streaming message.reasoning_content follows the same rule.
+	nonStream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"reasoning_content":"想一下","content":"你好"}}]}`)
+	}))
+	defer nonStream.Close()
+	if got, _, err := openAIFor(nonStream.URL, map[string]string{settings.FieldHideThink: "1"}).Translate(context.Background(), "hi", "en", "zh-CN"); err != nil || got != "你好" {
+		t.Errorf("non-stream hidden = (%q, %v), want 你好", got, err)
+	}
+	if got, _, err := openAIFor(nonStream.URL, nil).Translate(context.Background(), "hi", "en", "zh-CN"); err != nil || got != "<think>想一下</think>\n你好" {
+		t.Errorf("non-stream shown = (%q, %v)", got, err)
+	}
+}
+
+func TestLanguageNameCoversAllLangsTable(t *testing.T) {
+	cases := map[string]string{
+		"zh-CN": "简体中文",
+		"nl":    "荷兰语",
+		"pl":    "波兰语",
+		"uk":    "乌克兰语",
+		"hi":    "印地语",
+	}
+	for code, want := range cases {
+		if got := LanguageName(code); got != want {
+			t.Errorf("LanguageName(%q) = %q, want %q", code, got, want)
+		}
 	}
 }
 

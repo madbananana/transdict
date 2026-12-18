@@ -161,14 +161,50 @@ func TestOllamaWithPrompt(t *testing.T) {
 	if len(systems) != 2 {
 		t.Fatalf("系统提示词 %d 条", len(systems))
 	}
-	if !strings.Contains(systems[0], adHoc) || strings.Contains(systems[0], saved) {
-		t.Errorf("临时调用提示词不对: %q", systems[0])
+	if systems[0] != adHoc || strings.Contains(systems[0], saved) {
+		t.Errorf("临时调用应直接替换系统提示词: %q", systems[0])
 	}
 	if !strings.Contains(systems[1], saved) || strings.Contains(systems[1], adHoc) {
 		t.Errorf("原 provider 被污染: %q", systems[1])
 	}
 	if orig.(*ollama).Prompt != saved {
 		t.Errorf("原 Prompt 被改写: %q", orig.(*ollama).Prompt)
+	}
+}
+
+func TestOllamaTranslateStream(t *testing.T) {
+	var gotStream any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotStream = body["stream"]
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		_, _ = io.WriteString(w, "{\"message\":{\"content\":\"你\"},\"done\":false}\n")
+		_, _ = io.WriteString(w, "{\"message\":{\"content\":\"好\"},\"done\":false}\n")
+		_, _ = io.WriteString(w, "{\"message\":{\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\"}\n")
+	}))
+	defer srv.Close()
+
+	p, err := New(settings.Provider{Kind: "ollama", BaseURL: srv.URL, Model: "qwen2.5:7b"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	s, ok := p.(Streamer)
+	if !ok {
+		t.Fatal("ollama 必须实现 Streamer")
+	}
+	var partials []string
+	out, _, err := s.TranslateStream(context.Background(), "hello", "auto", "zh-CN", func(text string) {
+		partials = append(partials, text)
+	})
+	if err != nil {
+		t.Fatalf("TranslateStream: %v", err)
+	}
+	if gotStream != true {
+		t.Errorf("stream = %v, want true", gotStream)
+	}
+	if out != "你好" || len(partials) != 2 || partials[0] != "你" || partials[1] != "你好" {
+		t.Errorf("out=%q partials=%v", out, partials)
 	}
 }
 

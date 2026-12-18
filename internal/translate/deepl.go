@@ -15,10 +15,17 @@ import (
 )
 
 // DeepL v2. Free-plan keys end in ":fx" and must go to the free host.
+// Authentication uses the Authorization: DeepL-Auth-Key header (form auth_key
+// was deprecated by DeepL).
 type deepl struct {
 	APIKey string
 	httpc  *http.Client
 }
+
+var (
+	deeplFreeEndpoint = "https://api-free.deepl.com/v2/translate"
+	deeplProEndpoint  = "https://api.deepl.com/v2/translate"
+)
 
 func init() {
 	Register(settings.ServiceType{
@@ -35,14 +42,13 @@ func (d *deepl) Label() string { return "DeepL" }
 
 func (d *deepl) endpoint() string {
 	if strings.HasSuffix(d.APIKey, ":fx") {
-		return "https://api-free.deepl.com/v2/translate"
+		return deeplFreeEndpoint
 	}
-	return "https://api.deepl.com/v2/translate"
+	return deeplProEndpoint
 }
 
 func (d *deepl) Translate(ctx context.Context, text, sourceLang, targetLang string) (string, string, error) {
 	form := url.Values{}
-	form.Set("auth_key", d.APIKey)
 	form.Set("target_lang", DeepLCode(targetLang))
 	if sourceLang != "" && sourceLang != "auto" {
 		form.Set("source_lang", DeepLCode(sourceLang))
@@ -55,6 +61,7 @@ func (d *deepl) Translate(ctx context.Context, text, sourceLang, targetLang stri
 		return "", "", err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Authorization", "DeepL-Auth-Key "+d.APIKey)
 
 	resp, err := d.httpc.Do(req)
 	if err != nil {

@@ -185,8 +185,8 @@ func TestClaudeWithPrompt(t *testing.T) {
 	if len(systems) != 2 {
 		t.Fatalf("系统提示词 %d 条, 期望 2", len(systems))
 	}
-	if !strings.Contains(systems[0], adHoc) {
-		t.Errorf("临时指令未写入 system: %q", systems[0])
+	if systems[0] != adHoc {
+		t.Errorf("临时指令应直接替换默认系统提示词，实际 %q", systems[0])
 	}
 	if strings.Contains(systems[0], saved) {
 		t.Errorf("临时调用不应叠加已保存指令: %q", systems[0])
@@ -196,6 +196,42 @@ func TestClaudeWithPrompt(t *testing.T) {
 	}
 	if orig.(*claude).Prompt != saved {
 		t.Errorf("原 Prompt 字段被改写: %q", orig.(*claude).Prompt)
+	}
+}
+
+func TestClaudeTranslateStream(t *testing.T) {
+	var gotStream any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotStream = body["stream"]
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"你\"}}\n\n")
+		_, _ = io.WriteString(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"好\"}}\n\n")
+		_, _ = io.WriteString(w, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n")
+	}))
+	defer srv.Close()
+
+	p, err := New(settings.Provider{Kind: "claude", BaseURL: srv.URL, APIKey: "sk-ant"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	s, ok := p.(Streamer)
+	if !ok {
+		t.Fatal("claude 必须实现 Streamer")
+	}
+	var partials []string
+	out, _, err := s.TranslateStream(context.Background(), "hello", "auto", "zh-CN", func(text string) {
+		partials = append(partials, text)
+	})
+	if err != nil {
+		t.Fatalf("TranslateStream: %v", err)
+	}
+	if gotStream != true {
+		t.Errorf("stream = %v, want true", gotStream)
+	}
+	if out != "你好" || len(partials) != 2 || partials[0] != "你" || partials[1] != "你好" {
+		t.Errorf("out=%q partials=%v", out, partials)
 	}
 }
 

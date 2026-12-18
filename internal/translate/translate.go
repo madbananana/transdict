@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"transdict/internal/langs"
 	"transdict/internal/netp"
 	"transdict/internal/settings"
 )
@@ -203,18 +204,10 @@ func runQuery(ctx context.Context, name, label string, p Provider, text, src, ds
 	return r
 }
 
-// Canonical codes used across the app. Every provider maps from these.
-var langNames = map[string]string{
-	"zh-CN": "简体中文", "zh-TW": "繁体中文", "en": "英语", "ja": "日语", "ko": "韩语",
-	"fr": "法语", "de": "德语", "es": "西班牙语", "ru": "俄语", "it": "意大利语",
-	"pt": "葡萄牙语", "th": "泰语", "vi": "越南语", "ar": "阿拉伯语",
-}
-
+// LanguageName returns the Chinese display name for a canonical language code,
+// delegating to internal/langs so all 50+ supported languages work in AI prompts.
 func LanguageName(code string) string {
-	if n, ok := langNames[code]; ok {
-		return n
-	}
-	return code
+	return langs.Name(code)
 }
 
 // DeepLCode converts a canonical code to DeepL's target_lang vocabulary.

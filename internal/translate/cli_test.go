@@ -257,10 +257,30 @@ func TestCLIArgvAndPrompt(t *testing.T) {
 			if strings.Contains(combined, saved) {
 				t.Errorf("临时调用混入了已保存指令: %q", combined)
 			}
-			if !strings.Contains(combined, LanguageName("en")) {
-				t.Errorf("副本提示词缺少目标语言: %q", combined)
+			if strings.Contains(combined, "把用户提供的文本翻译成") {
+				t.Errorf("临时指令应直接替换默认翻译提示词: %q", combined)
 			}
 		})
+	}
+}
+
+func TestCLIExecRunSeparatesStdoutAndStderr(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses /bin/sh")
+	}
+	c := &cliProvider{Name: "TestCLI"}
+	// Stderr noise on a zero exit must not corrupt stdout translation text.
+	out, err := c.execRun(context.Background(), "/bin/sh", []string{"-c", "echo warning >&2; printf '你好世界'"}, "")
+	if err != nil {
+		t.Fatalf("execRun: %v", err)
+	}
+	if out != "你好世界" {
+		t.Errorf("stdout = %q, want 你好世界（stderr 不应混入译文）", out)
+	}
+	// Non-zero exit should surface stderr cleanly.
+	_, err = c.execRun(context.Background(), "/bin/sh", []string{"-c", "echo boom >&2; exit 2"}, "")
+	if err == nil || !strings.Contains(err.Error(), "boom") || !strings.Contains(err.Error(), "退出码 2") {
+		t.Errorf("err = %v, want 退出码 2 and boom", err)
 	}
 }
 

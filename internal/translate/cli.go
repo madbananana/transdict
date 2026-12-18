@@ -21,11 +21,12 @@ import (
 // slice plus a stdin reader: no shell is ever spawned, so a quoted sentence or
 // a backtick in the source text cannot become a command.
 type cliProvider struct {
-	Name   string
-	Binary string
-	Model  string
-	Prompt string
-	Effort string
+	Name     string
+	Binary   string
+	Model    string
+	Prompt   string
+	Effort   string
+	override bool
 
 	// args builds the argv tail; input builds the stdin payload, and a nil
 	// input means the CLI takes the whole prompt as an argument instead.
@@ -126,15 +127,19 @@ func (c *cliProvider) Label() string {
 	return c.Name
 }
 
-// WithPrompt swaps the ad-hoc 润色/总结 instruction in for the saved one; the
-// original provider keeps its settings.
+// WithPrompt swaps the ad-hoc 润色/总结 instruction in for the default
+// translation instruction; the original provider keeps its settings.
 func (c *cliProvider) WithPrompt(prompt string) Provider {
 	clone := *c
 	clone.Prompt = prompt
+	clone.override = true
 	return &clone
 }
 
 func (c *cliProvider) instruction(targetLang string) string {
+	if c.override && strings.TrimSpace(c.Prompt) != "" {
+		return strings.TrimSpace(c.Prompt)
+	}
 	sb := strings.Builder{}
 	sb.WriteString("把用户提供的文本翻译成")
 	sb.WriteString(LanguageName(targetLang))
@@ -175,8 +180,36 @@ func (c *cliProvider) Translate(ctx context.Context, text, sourceLang, targetLan
 	return out, "", nil
 }
 
+const (
+	cliMaxStdout = 4 << 20
+	cliMaxStderr = 256 << 10
+)
+
+// limitedBuffer captures at most limit bytes while silently draining excess
+// output so a noisy child process can neither exhaust memory nor block on a
+// full pipe.
+type limitedBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if remain := b.limit - b.buf.Len(); remain > 0 {
+		if len(p) <= remain {
+			b.buf.Write(p)
+		} else {
+			b.buf.Write(p[:remain])
+		}
+	}
+	return len(p), nil
+}
+
+func (b *limitedBuffer) String() string { return b.buf.String() }
+
 // execRun is the real command runner. The context deadline both bounds the
-// wait and kills the child, so a CLI stuck on login cannot pin a query.
+// wait and kills the child, so a CLI stuck on login cannot pin a query. Stdout
+// and stderr stay separate so progress spinners or warnings on stderr never
+// corrupt the returned translation.
 func (c *cliProvider) execRun(ctx context.Context, path string, args []string, stdin string) (string, error) {
 	window := netp.Timeout(cliTimeout)
 	ctx, cancel := context.WithTimeout(ctx, window)
@@ -186,23 +219,27 @@ func (c *cliProvider) execRun(ctx context.Context, path string, args []string, s
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
+	stdout := &limitedBuffer{limit: cliMaxStdout}
+	stderr := &limitedBuffer{limit: cliMaxStderr}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 
 	err := cmd.Run()
-	out := buf.String()
 	if err != nil {
+		detail := strings.TrimSpace(stderr.String())
+		if detail == "" {
+			detail = strings.TrimSpace(stdout.String())
+		}
 		if ctx.Err() != nil {
-			return "", fmt.Errorf("超过 %s 未返回：%s", window, truncate(out))
+			return "", fmt.Errorf("超过 %s 未返回：%s", window, truncate(detail))
 		}
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {
-			return "", fmt.Errorf("退出码 %d：%s", exit.ExitCode(), truncate(out))
+			return "", fmt.Errorf("退出码 %d：%s", exit.ExitCode(), truncate(detail))
 		}
 		return "", err
 	}
-	return out, nil
+	return stdout.String(), nil
 }
 
 // cliMissing is deliberately actionable: the two fixes are installing the

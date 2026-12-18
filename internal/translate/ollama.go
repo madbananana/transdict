@@ -1,6 +1,7 @@
 package translate
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -19,11 +20,13 @@ import (
 // answers as soon as the model is loaded, which is why the client timeout is
 // long — a cold first load of a large model is slow but not an error.
 type ollama struct {
-	BaseURL string
-	Model   string
-	Prompt  string
+	BaseURL  string
+	Model    string
+	Prompt   string
+	override bool
 
-	httpc *http.Client
+	httpc   *http.Client
+	streamc *http.Client
 }
 
 var (
@@ -62,18 +65,24 @@ func newOllama(baseURL, model, prompt string) *ollama {
 		Model:   model,
 		Prompt:  prompt,
 		httpc:   netp.Client(120 * time.Second),
+		streamc: netp.StreamClient(),
 	}
 }
 
 func (o *ollama) Label() string { return "Ollama · " + o.Model }
 
+// WithPrompt replaces the default translation system prompt for one call.
 func (o *ollama) WithPrompt(prompt string) Provider {
 	clone := *o
 	clone.Prompt = prompt
+	clone.override = true
 	return &clone
 }
 
 func (o *ollama) systemPrompt(targetLang string) string {
+	if o.override && strings.TrimSpace(o.Prompt) != "" {
+		return strings.TrimSpace(o.Prompt)
+	}
 	sb := strings.Builder{}
 	sb.WriteString("把下面的文本翻译成")
 	sb.WriteString(LanguageName(targetLang))
@@ -85,10 +94,10 @@ func (o *ollama) systemPrompt(targetLang string) string {
 	return sb.String()
 }
 
-func (o *ollama) Translate(ctx context.Context, text, sourceLang, targetLang string) (string, string, error) {
+func (o *ollama) buildRequest(ctx context.Context, text, targetLang string, stream bool) (*http.Request, error) {
 	body, err := json.Marshal(map[string]any{
 		"model":  o.Model,
-		"stream": false,
+		"stream": stream,
 		"options": map[string]any{
 			"temperature": 0.2,
 		},
@@ -98,16 +107,22 @@ func (o *ollama) Translate(ctx context.Context, text, sourceLang, targetLang str
 		},
 	})
 	if err != nil {
-		return "", "", err
+		return nil, err
 	}
-
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, o.BaseURL+"/api/chat",
 		bytes.NewReader(body))
 	if err != nil {
-		return "", "", err
+		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	return req, nil
+}
 
+func (o *ollama) Translate(ctx context.Context, text, sourceLang, targetLang string) (string, string, error) {
+	req, err := o.buildRequest(ctx, text, targetLang, false)
+	if err != nil {
+		return "", "", err
+	}
 	resp, err := o.httpc.Do(req)
 	if err != nil {
 		return "", "", err
@@ -122,13 +137,88 @@ func (o *ollama) Translate(ctx context.Context, text, sourceLang, targetLang str
 	// Ollama reports "model not found" as a 404 with a plain {"error":...},
 	// so the status is examined before the success payload is decoded.
 	if resp.StatusCode != http.StatusOK {
-		var errOnly struct {
-			Error string `json:"error"`
-		}
-		_ = json.Unmarshal(raw, &errOnly)
-		return "", "", fmt.Errorf("Ollama HTTP %d: %s", resp.StatusCode, ollamaErrText(errOnly.Error, raw))
+		return "", "", ollamaHTTPError(resp.StatusCode, raw)
+	}
+	return o.parseReply(raw)
+}
+
+// TranslateStream streams Ollama's NDJSON /api/chat response token by token.
+func (o *ollama) TranslateStream(ctx context.Context, text, sourceLang, targetLang string,
+	onText func(string)) (string, string, error) {
+	req, err := o.buildRequest(ctx, text, targetLang, true)
+	if err != nil {
+		return "", "", err
+	}
+	client := o.streamc
+	if client == nil {
+		client = netp.StreamClient()
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", "", err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+		return "", "", ollamaHTTPError(resp.StatusCode, raw)
 	}
 
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 64<<10), 1<<20)
+	var answer strings.Builder
+	var doneReason string
+
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var chunk struct {
+			Message struct {
+				Content json.RawMessage `json:"content"`
+			} `json:"message"`
+			Done       bool   `json:"done"`
+			DoneReason string `json:"done_reason"`
+			Error      string `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(line), &chunk); err != nil {
+			return "", "", fmt.Errorf("Ollama 响应解析失败: %s", truncate(line))
+		}
+		if chunk.Error != "" {
+			return "", "", fmt.Errorf("Ollama: %s", ollamaErrText(chunk.Error, []byte(line)))
+		}
+		if len(chunk.Message.Content) > 0 {
+			piece, err := contentText(chunk.Message.Content)
+			if err != nil {
+				return "", "", err
+			}
+			if piece != "" {
+				answer.WriteString(piece)
+				if onText != nil {
+					onText(answer.String())
+				}
+			}
+		}
+		if chunk.Done {
+			doneReason = chunk.DoneReason
+			break
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return "", "", err
+	}
+	out := strings.TrimSpace(answer.String())
+	if out == "" {
+		return "", "", fmt.Errorf("Ollama 返回空译文，本地模型 %s 可能不支持该任务", o.Model)
+	}
+	if doneReason == "length" {
+		return out, "", fmt.Errorf("Ollama 译文因达到长度上限被截断（num_predict 太小）")
+	}
+	return out, "", nil
+}
+
+func (o *ollama) parseReply(raw []byte) (string, string, error) {
 	var payload struct {
 		Message struct {
 			Content json.RawMessage `json:"content"`
@@ -139,7 +229,6 @@ func (o *ollama) Translate(ctx context.Context, text, sourceLang, targetLang str
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return "", "", fmt.Errorf("Ollama 响应解析失败: %s", truncate(string(raw)))
 	}
-
 	out, err := contentText(payload.Message.Content)
 	if err != nil {
 		return "", "", err
@@ -152,6 +241,14 @@ func (o *ollama) Translate(ctx context.Context, text, sourceLang, targetLang str
 		return out, "", fmt.Errorf("Ollama 译文因达到长度上限被截断（num_predict 太小）")
 	}
 	return out, "", nil
+}
+
+func ollamaHTTPError(status int, raw []byte) error {
+	var errOnly struct {
+		Error string `json:"error"`
+	}
+	_ = json.Unmarshal(raw, &errOnly)
+	return fmt.Errorf("Ollama HTTP %d: %s", status, ollamaErrText(errOnly.Error, raw))
 }
 
 func ollamaErrText(msg string, raw []byte) string {

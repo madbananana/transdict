@@ -84,16 +84,24 @@ var bingVoices = map[string]bingVoice{
 	"ka":    {"ka-GE", "ka-GE-EkaNeural"},
 }
 
-type bing struct {
-	translator string
-	httpc      *http.Client
-
-	mu      sync.Mutex
+type bingToken struct {
 	origin  string
 	ig, iid string
 	key     string
 	token   string
 	expires time.Time
+}
+
+// Package-level credential cache shared across per-query *bing instances so
+// every button press does not pay for a full translator page reload.
+var (
+	bingTokenMu sync.Mutex
+	bingTokens  = map[string]bingToken{}
+)
+
+type bing struct {
+	translator string
+	httpc      *http.Client
 }
 
 func init() {
@@ -128,10 +136,11 @@ func (b *bing) Speak(ctx context.Context, text, lang string, slow bool) (*Clip, 
 	ssml := bingSSML(clampRunes(text, limit), lang, slow)
 
 	for attempt := 0; attempt < 2; attempt++ {
-		if err := b.ensureToken(ctx); err != nil {
+		tok, err := b.ensureToken(ctx)
+		if err != nil {
 			return nil, err
 		}
-		clip, retry, err := b.speakWithToken(ctx, ssml)
+		clip, retry, err := b.speakWithToken(ctx, ssml, tok)
 		if err != nil {
 			return nil, err
 		}
@@ -145,100 +154,103 @@ func (b *bing) Speak(ctx context.Context, text, lang string, slow bool) (*Clip, 
 	return nil, fmt.Errorf("Bing 朗读：语音令牌已失效，请重试")
 }
 
-func (b *bing) ensureToken(ctx context.Context) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.token != "" && time.Now().Before(b.expires) {
-		return nil
+func (b *bing) ensureToken(ctx context.Context) (bingToken, error) {
+	bingTokenMu.Lock()
+	if cached, ok := bingTokens[b.translator]; ok && cached.token != "" && time.Now().Before(cached.expires) {
+		bingTokenMu.Unlock()
+		return cached, nil
 	}
+	bingTokenMu.Unlock()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, b.translator, nil)
 	if err != nil {
-		return err
+		return bingToken{}, err
 	}
 	req.Header.Set("User-Agent", userAgentChrome)
 	req.Header.Set("Accept", "text/html,application/xhtml+xml")
 
 	resp, err := b.httpc.Do(req)
 	if err != nil {
-		return fmt.Errorf("Bing 朗读获取令牌失败: %w", err)
+		return bingToken{}, fmt.Errorf("Bing 朗读获取令牌失败: %w", err)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return fmt.Errorf("Bing 朗读读取页面失败: %w", err)
+		return bingToken{}, fmt.Errorf("Bing 朗读读取页面失败: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("Bing 朗读获取令牌失败（HTTP %d）", resp.StatusCode)
+		return bingToken{}, fmt.Errorf("Bing 朗读获取令牌失败（HTTP %d）", resp.StatusCode)
 	}
 
 	html := string(body)
 	abuse := bingAbusePatt.FindStringSubmatch(html)
 	if len(abuse) != 2 {
-		return fmt.Errorf("Bing 朗读：页面里没有语音令牌")
+		return bingToken{}, fmt.Errorf("Bing 朗读：页面里没有语音令牌")
 	}
 	parts := strings.Split(strings.ReplaceAll(abuse[1], `"`, ""), ",")
 	if len(parts) < 3 {
-		return fmt.Errorf("Bing 朗读：语音令牌格式不对")
+		return bingToken{}, fmt.Errorf("Bing 朗读：语音令牌格式不对")
 	}
 	issued, err := strconv.ParseInt(strings.TrimSpace(parts[0]), 10, 64)
 	if err != nil {
-		return fmt.Errorf("Bing 朗读：语音令牌格式不对")
+		return bingToken{}, fmt.Errorf("Bing 朗读：语音令牌格式不对")
 	}
 	ttl, err := strconv.ParseInt(strings.TrimSpace(parts[2]), 10, 64)
 	if err != nil || ttl <= 0 {
 		ttl = 3600000
 	}
 
+	tok := bingToken{
+		key:   strings.TrimSpace(parts[0]),
+		token: strings.TrimSpace(parts[1]),
+	}
 	if m := bingIGPattern.FindStringSubmatch(html); len(m) == 2 {
-		b.ig = m[1]
+		tok.ig = m[1]
 	}
 	if m := bingIIDPattern.FindStringSubmatch(html); len(m) == 2 {
-		b.iid = m[1]
+		tok.iid = m[1]
 	}
-	b.key = strings.TrimSpace(parts[0])
-	b.token = strings.TrimSpace(parts[1])
 	// Refresh at half-life: the token stays usable while the next page load is
 	// cheap, instead of failing exactly when it matters.
 	if ttl > 1000 {
 		ttl /= 2
 	}
-	b.expires = time.UnixMilli(issued + ttl)
+	tok.expires = time.UnixMilli(issued + ttl)
 
 	if resp.Request != nil && resp.Request.URL != nil {
 		u := resp.Request.URL
-		b.origin = u.Scheme + "://" + u.Host
+		tok.origin = u.Scheme + "://" + u.Host
 	} else {
-		b.origin = "https://www.bing.com"
+		tok.origin = "https://www.bing.com"
 	}
-	return nil
+
+	bingTokenMu.Lock()
+	bingTokens[b.translator] = tok
+	bingTokenMu.Unlock()
+	return tok, nil
 }
 
 func (b *bing) invalidate() {
-	b.mu.Lock()
-	b.token = ""
-	b.mu.Unlock()
+	bingTokenMu.Lock()
+	delete(bingTokens, b.translator)
+	bingTokenMu.Unlock()
 }
 
-func (b *bing) speakWithToken(ctx context.Context, ssml string) (*Clip, bool, error) {
-	b.mu.Lock()
-	origin, ig, iid, key, token := b.origin, b.ig, b.iid, b.key, b.token
-	b.mu.Unlock()
-
-	u, err := url.Parse(origin + "/tfettts")
+func (b *bing) speakWithToken(ctx context.Context, ssml string, tok bingToken) (*Clip, bool, error) {
+	u, err := url.Parse(tok.origin + "/tfettts")
 	if err != nil {
 		return nil, false, err
 	}
 	q := u.Query()
 	q.Set("isVertical", "1")
-	q.Set("IG", ig)
-	q.Set("IID", iid)
+	q.Set("IG", tok.ig)
+	q.Set("IID", tok.iid)
 	u.RawQuery = q.Encode()
 
 	form := url.Values{}
 	form.Set("ssml", ssml)
-	form.Set("token", token)
-	form.Set("key", key)
+	form.Set("token", tok.token)
+	form.Set("key", tok.key)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), strings.NewReader(form.Encode()))
 	if err != nil {
@@ -246,7 +258,7 @@ func (b *bing) speakWithToken(ctx context.Context, ssml string) (*Clip, bool, er
 	}
 	req.Header.Set("User-Agent", userAgentChrome)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("Referer", origin+"/translator")
+	req.Header.Set("Referer", tok.origin+"/translator")
 
 	resp, err := b.httpc.Do(req)
 	if err != nil {

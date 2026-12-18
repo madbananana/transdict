@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"transdict/internal/netp"
+	"transdict/internal/registry"
 	"transdict/internal/settings"
 )
 
@@ -78,47 +79,26 @@ func RunQuery(ctx context.Context, name, label string, p Provider, text, lang st
 
 type Factory func(p settings.Provider) (Provider, error)
 
-type regEntry struct {
-	meta settings.ServiceType
-	make Factory
-}
-
-var registry = map[settings.ProviderKind]regEntry{}
+var reg = registry.New[Provider](settings.CatTTS)
 
 func Register(meta settings.ServiceType, f Factory) {
-	meta.Category = settings.CatTTS
-	registry[meta.Kind] = regEntry{meta: meta, make: f}
+	reg.Register(meta, registry.Factory[Provider](f))
 }
 
-func Types() []settings.ServiceType {
-	out := make([]settings.ServiceType, 0, len(registry))
-	for _, e := range registry {
-		out = append(out, e.meta)
-	}
-	return out
-}
+func Types() []settings.ServiceType { return reg.Types() }
 
-func Meta(kind settings.ProviderKind) (settings.ServiceType, bool) {
-	e, ok := registry[kind]
-	if !ok {
-		return settings.ServiceType{}, false
-	}
-	return e.meta, true
-}
+func Meta(kind settings.ProviderKind) (settings.ServiceType, bool) { return reg.Meta(kind) }
 
 func New(p settings.Provider) (Provider, error) {
-	e, ok := registry[p.Kind]
+	impl, ok, err := reg.New(p)
 	if !ok {
 		return nil, &UnknownKind{Kind: p.Kind}
 	}
-	return e.make(p)
+	return impl, err
 }
 
 type UnknownKind struct{ Kind string }
 
 func (e *UnknownKind) Error() string { return "未知的朗读服务：" + e.Kind }
 
-func Ready(p settings.Provider) bool {
-	m, ok := Meta(p.Kind)
-	return ok && p.Enabled && p.IsReady(m)
-}
+func Ready(p settings.Provider) bool { return reg.Ready(p) }

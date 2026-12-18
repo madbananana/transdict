@@ -90,10 +90,11 @@ func TestGeminiTranslate(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			var got geminiRequest
-			var gotPath, gotKey string
+			var gotPath, gotHeaderKey, gotQueryKey string
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				gotPath = r.URL.Path
-				gotKey = r.URL.Query().Get("key")
+				gotHeaderKey = r.Header.Get("x-goog-api-key")
+				gotQueryKey = r.URL.Query().Get("key")
 				raw, _ := io.ReadAll(r.Body)
 				if err := json.Unmarshal(raw, &got); err != nil {
 					t.Errorf("请求体不是合法 JSON: %v (%s)", err, raw)
@@ -135,12 +136,15 @@ func TestGeminiTranslate(t *testing.T) {
 				t.Errorf("detect = %q, Gemini 不返回检测语言", detected)
 			}
 
-			// Wire shape: model in the path, key in the query, text in parts.
+			// Wire shape: model in the path, key in x-goog-api-key header (never query), text in parts.
 			if want := "/v1beta/models/gemini-2.0-flash:generateContent"; gotPath != want {
 				t.Errorf("路径 = %q, 期望 %q", gotPath, want)
 			}
-			if gotKey != "secret-key" {
-				t.Errorf("query key = %q, 期望 secret-key", gotKey)
+			if gotHeaderKey != "secret-key" {
+				t.Errorf("x-goog-api-key = %q, 期望 secret-key", gotHeaderKey)
+			}
+			if gotQueryKey != "" {
+				t.Errorf("query key = %q, 不应将密钥放在 URL 查询参数里", gotQueryKey)
 			}
 			if len(got.Contents) != 1 || got.Contents[0].Role != "user" {
 				t.Fatalf("contents = %+v, 期望一条 user 消息", got.Contents)
@@ -219,8 +223,8 @@ func TestGeminiWithPrompt(t *testing.T) {
 	if len(systemPrompts) != 2 {
 		t.Fatalf("收到 %d 个提示词, 期望 2", len(systemPrompts))
 	}
-	if !strings.Contains(systemPrompts[0], "改成口语化") {
-		t.Errorf("临时指令未进入系统提示词: %q", systemPrompts[0])
+	if systemPrompts[0] != "改成口语化" {
+		t.Errorf("临时指令应直接替换默认系统提示词，实际 %q", systemPrompts[0])
 	}
 	if strings.Contains(systemPrompts[0], saved) {
 		t.Errorf("已保存的附加指令不应与临时指令叠加: %q", systemPrompts[0])
@@ -230,6 +234,50 @@ func TestGeminiWithPrompt(t *testing.T) {
 	}
 	if got := orig.(*gemini).Prompt; got != saved {
 		t.Errorf("原 provider 的 Prompt 被改成 %q", got)
+	}
+}
+
+func TestGeminiTranslateStream(t *testing.T) {
+	var gotPath, gotAlt, gotHeaderKey, gotQueryKey string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotAlt = r.URL.Query().Get("alt")
+		gotHeaderKey = r.Header.Get("x-goog-api-key")
+		gotQueryKey = r.URL.Query().Get("key")
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"你好，\"}]}}]}\n\n")
+		_, _ = io.WriteString(w, "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"世界\"}]},\"finishReason\":\"STOP\"}]}\n\n")
+	}))
+	defer srv.Close()
+
+	p, err := New(settings.Provider{
+		Kind: "gemini", BaseURL: srv.URL, APIKey: "sk-gem", Model: "gemini-2.0-flash",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	s, ok := p.(Streamer)
+	if !ok {
+		t.Fatal("gemini 必须实现 Streamer")
+	}
+	var partials []string
+	out, _, err := s.TranslateStream(context.Background(), "hello", "auto", "zh-CN", func(text string) {
+		partials = append(partials, text)
+	})
+	if err != nil {
+		t.Fatalf("TranslateStream: %v", err)
+	}
+	if out != "你好，世界" {
+		t.Errorf("out = %q, want 你好，世界", out)
+	}
+	if len(partials) != 2 || partials[0] != "你好，" || partials[1] != "你好，世界" {
+		t.Errorf("partials = %v", partials)
+	}
+	if gotPath != "/v1beta/models/gemini-2.0-flash:streamGenerateContent" || gotAlt != "sse" {
+		t.Errorf("stream url path=%q alt=%q", gotPath, gotAlt)
+	}
+	if gotHeaderKey != "sk-gem" || gotQueryKey != "" {
+		t.Errorf("header=%q query=%q", gotHeaderKey, gotQueryKey)
 	}
 }
 

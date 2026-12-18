@@ -1,6 +1,7 @@
 package translate
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -19,12 +20,14 @@ import (
 // rather than a Bearer token, the system instruction is a top-level field
 // instead of a message, and max_tokens is mandatory.
 type claude struct {
-	BaseURL string
-	APIKey  string
-	Model   string
-	Prompt  string
+	BaseURL  string
+	APIKey   string
+	Model    string
+	Prompt   string
+	override bool
 
-	httpc *http.Client
+	httpc   *http.Client
+	streamc *http.Client
 }
 
 var (
@@ -68,20 +71,26 @@ func newClaude(baseURL, apiKey, model, prompt string) *claude {
 		Model:   model,
 		Prompt:  prompt,
 		httpc:   netp.Client(120 * time.Second),
+		streamc: netp.StreamClient(),
 	}
 }
 
 func (c *claude) Label() string { return "Claude · " + c.Model }
 
-// WithPrompt returns a copy holding only the ad-hoc instruction, leaving the
-// registered provider untouched so the next plain translation is unaffected.
+// WithPrompt returns a copy holding only the ad-hoc instruction, replacing the
+// default translation system prompt for that call while leaving the original
+// provider untouched.
 func (c *claude) WithPrompt(prompt string) Provider {
 	clone := *c
 	clone.Prompt = prompt
+	clone.override = true
 	return &clone
 }
 
 func (c *claude) systemPrompt(targetLang string) string {
+	if c.override && strings.TrimSpace(c.Prompt) != "" {
+		return strings.TrimSpace(c.Prompt)
+	}
 	sb := strings.Builder{}
 	sb.WriteString("你是专业文学与实务译者。将用户提供的文本翻译成")
 	sb.WriteString(LanguageName(targetLang))
@@ -93,8 +102,8 @@ func (c *claude) systemPrompt(targetLang string) string {
 	return sb.String()
 }
 
-func (c *claude) Translate(ctx context.Context, text, sourceLang, targetLang string) (string, string, error) {
-	body, err := json.Marshal(map[string]any{
+func (c *claude) buildRequest(ctx context.Context, text, targetLang string, stream bool) (*http.Request, error) {
+	payloadIn := map[string]any{
 		"model":      c.Model,
 		"max_tokens": claudeDefaultMaxToken,
 		"system":     c.systemPrompt(targetLang),
@@ -102,20 +111,30 @@ func (c *claude) Translate(ctx context.Context, text, sourceLang, targetLang str
 			{"role": "user", "content": text},
 		},
 		"temperature": 0.2,
-	})
-	if err != nil {
-		return "", "", err
 	}
-
+	if stream {
+		payloadIn["stream"] = true
+	}
+	body, err := json.Marshal(payloadIn)
+	if err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/v1/messages",
 		bytes.NewReader(body))
 	if err != nil {
-		return "", "", err
+		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("x-api-key", c.APIKey)
 	req.Header.Set("anthropic-version", claudeAPIVersion)
+	return req, nil
+}
 
+func (c *claude) Translate(ctx context.Context, text, sourceLang, targetLang string) (string, string, error) {
+	req, err := c.buildRequest(ctx, text, targetLang, false)
+	if err != nil {
+		return "", "", err
+	}
 	resp, err := c.httpc.Do(req)
 	if err != nil {
 		return "", "", err
@@ -126,17 +145,98 @@ func (c *claude) Translate(ctx context.Context, text, sourceLang, targetLang str
 	if err != nil {
 		return "", "", err
 	}
-
-	// A failure body is checked before anything else: a proxy or gateway may
-	// answer HTML, and the status is the reliable part of that signal.
 	if resp.StatusCode != http.StatusOK {
-		var errOnly struct {
-			Error claudeErrBody `json:"error"`
+		return "", "", claudeHTTPError(resp.StatusCode, raw)
+	}
+	return parseClaudeReply(raw)
+}
+
+// TranslateStream streams Anthropic SSE deltas and falls back gracefully if an
+// intermediate proxy answers with a whole JSON message.
+func (c *claude) TranslateStream(ctx context.Context, text, sourceLang, targetLang string,
+	onText func(string)) (string, string, error) {
+	req, err := c.buildRequest(ctx, text, targetLang, true)
+	if err != nil {
+		return "", "", err
+	}
+	client := c.streamc
+	if client == nil {
+		client = netp.StreamClient()
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", "", err
+	}
+	defer resp.Body.Close()
+
+	if !strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		if err != nil {
+			return "", "", err
 		}
-		_ = json.Unmarshal(raw, &errOnly)
-		return "", "", fmt.Errorf("Claude HTTP %d: %s", resp.StatusCode, claudeErrText(errOnly.Error, raw))
+		if resp.StatusCode != http.StatusOK {
+			return "", "", claudeHTTPError(resp.StatusCode, raw)
+		}
+		out, detected, err := parseClaudeReply(raw)
+		if out != "" && onText != nil {
+			onText(out)
+		}
+		return out, detected, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+		return "", "", claudeHTTPError(resp.StatusCode, raw)
 	}
 
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 64<<10), 1<<20)
+	var answer strings.Builder
+	var stopReason string
+
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "" || data == "[DONE]" {
+			continue
+		}
+		var evt struct {
+			Type  string `json:"type"`
+			Delta struct {
+				Type       string `json:"type"`
+				Text       string `json:"text"`
+				StopReason string `json:"stop_reason"`
+			} `json:"delta"`
+			Error claudeErrBody `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(data), &evt); err != nil {
+			continue
+		}
+		switch evt.Type {
+		case "error":
+			return "", "", fmt.Errorf("Claude 返回错误: %s", claudeErrText(evt.Error, []byte(data)))
+		case "content_block_delta":
+			if evt.Delta.Text != "" {
+				answer.WriteString(evt.Delta.Text)
+				if onText != nil {
+					onText(answer.String())
+				}
+			}
+		case "message_delta":
+			if evt.Delta.StopReason != "" {
+				stopReason = evt.Delta.StopReason
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return "", "", err
+	}
+	return finishClaudeText(answer.String(), stopReason)
+}
+
+func parseClaudeReply(raw []byte) (string, string, error) {
 	var payload struct {
 		Type       string          `json:"type"`
 		Content    json.RawMessage `json:"content"`
@@ -148,19 +248,22 @@ func (c *claude) Translate(ctx context.Context, text, sourceLang, targetLang str
 	if payload.Type == "error" {
 		return "", "", fmt.Errorf("Claude 返回错误: %s", truncate(string(raw)))
 	}
-
 	out, err := contentText(payload.Content)
 	if err != nil {
 		return "", "", err
 	}
-	out = strings.TrimSpace(out)
+	return finishClaudeText(out, payload.StopReason)
+}
+
+func finishClaudeText(rawText, stopReason string) (string, string, error) {
+	out := strings.TrimSpace(rawText)
 	if out == "" {
-		if payload.StopReason == "refusal" {
+		if stopReason == "refusal" {
 			return "", "", fmt.Errorf("Claude 拒绝翻译这段文本")
 		}
-		return "", "", fmt.Errorf("Claude 未给出译文（stop_reason=%s）", claudeStopName(payload.StopReason))
+		return "", "", fmt.Errorf("Claude 未给出译文（stop_reason=%s）", claudeStopName(stopReason))
 	}
-	switch payload.StopReason {
+	switch stopReason {
 	case "", "end_turn", "stop_sequence":
 		// Normal completion; stop_sequence still leaves usable text above.
 	case "max_tokens":
@@ -168,9 +271,17 @@ func (c *claude) Translate(ctx context.Context, text, sourceLang, targetLang str
 	case "refusal":
 		return out, "", fmt.Errorf("Claude 拒绝翻译这段文本")
 	default:
-		return out, "", fmt.Errorf("Claude 译文不完整（stop_reason=%s）", payload.StopReason)
+		return out, "", fmt.Errorf("Claude 译文不完整（stop_reason=%s）", stopReason)
 	}
 	return out, "", nil
+}
+
+func claudeHTTPError(status int, raw []byte) error {
+	var errOnly struct {
+		Error claudeErrBody `json:"error"`
+	}
+	_ = json.Unmarshal(raw, &errOnly)
+	return fmt.Errorf("Claude HTTP %d: %s", status, claudeErrText(errOnly.Error, raw))
 }
 
 // claudeErrBody is the {"error":{"type","message"}} envelope.
