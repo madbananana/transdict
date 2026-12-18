@@ -156,3 +156,39 @@ func TestSpeechIsWordedOnTheWayOut(t *testing.T) {
 		t.Errorf("chinese error = %q, want the source text", got.Error)
 	}
 }
+
+func TestLocalizedTypesTranslatesFieldNoteAndOptions(t *testing.T) {
+	defer l10n.Set("zh-CN")
+
+	in := []settings.ServiceType{{
+		Name: "视觉大模型",
+		Note: "使用多模态大模型识别图片文字",
+		Fields: []settings.Field{{
+			Key:         settings.FieldUsageStatus,
+			Label:       "使用状态",
+			Placeholder: "默认",
+			Note:        "跟随窗口勾选",
+			Options: []settings.FieldOption{
+				{Value: settings.UsageDefault, Label: "默认"},
+				{Value: settings.UsageAlwaysOn, Label: "始终开启"},
+			},
+		}},
+	}}
+
+	l10n.Set("en")
+	out := localizedTypes(in)
+	if len(out) != 1 || len(out[0].Fields) != 1 || len(out[0].Fields[0].Options) != 2 {
+		t.Fatalf("unexpected shape: %+v", out)
+	}
+	f := out[0].Fields[0]
+	if f.Note != l10n.T("跟随窗口勾选") {
+		t.Errorf("Field.Note = %q, want %q", f.Note, l10n.T("跟随窗口勾选"))
+	}
+	if f.Options[0].Label != l10n.T("默认") || f.Options[1].Label != l10n.T("始终开启") {
+		t.Errorf("Field.Options = %+v, want translated labels", f.Options)
+	}
+	// Ensure caller's original slice was not mutated.
+	if in[0].Fields[0].Options[0].Label != "默认" || in[0].Fields[0].Note != "跟随窗口勾选" {
+		t.Error("localizedTypes mutated the input ServiceType slice")
+	}
+}

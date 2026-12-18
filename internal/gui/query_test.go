@@ -1,8 +1,15 @@
 package gui
 
 import (
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"transdict/internal/dict"
 	"transdict/internal/ocr"
@@ -323,5 +330,291 @@ func TestSpeakLangPicksTheEnglishVoice(t *testing.T) {
 		if got := speakLang(c.lang, c.pref); got != c.want {
 			t.Errorf("speakLang(%q, %q) = %q, want %q", c.lang, c.pref, got, c.want)
 		}
+	}
+}
+
+func TestRetryStreamsWithoutFocusStealingAndCanBeSuperseded(t *testing.T) {
+	t.Run("streaming retry emits partials quietly when visible", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			chunks := []string{"你", "好", "世", "界"}
+			for _, ch := range chunks {
+				_, _ = fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":%q}}]}\n\n", ch)
+				if flusher != nil {
+					flusher.Flush()
+				}
+				time.Sleep(35 * time.Millisecond)
+			}
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}))
+		defer srv.Close()
+
+		store := testStore(t)
+		if _, err := store.Update(func(c *settings.Config) {
+			c.Translate = []settings.Provider{{
+				ID:       "tr-ai",
+				Category: settings.CatTranslate,
+				Kind:     "openai",
+				Label:    "AI 模型",
+				Enabled:  true,
+				APIKey:   "sk-test",
+				BaseURL:  srv.URL,
+				Model:    "gpt-4o-mini",
+			}}
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		var (
+			mu             sync.Mutex
+			partials       int
+			partialPresent int32
+			finalDone      = make(chan query.Response, 1)
+			presentDone    = make(chan struct{}, 4)
+			presentCalls   atomic.Int32
+		)
+		s := New(store, nil, nil, "1.0.0")
+		s.mainVisibleHook = func() bool { return true }
+		s.presentHook = func() {
+			presentCalls.Add(1)
+			select {
+			case presentDone <- struct{}{}:
+			default:
+			}
+		}
+		s.onEvent = func(name string, data ...any) {
+			if name != EventResult || len(data) == 0 {
+				return
+			}
+			res, ok := data[0].(query.Response)
+			if !ok {
+				return
+			}
+			if res.Partial {
+				mu.Lock()
+				partials++
+				partialPresent = presentCalls.Load()
+				mu.Unlock()
+				return
+			}
+			select {
+			case finalDone <- res:
+			default:
+			}
+		}
+		s.mu.Lock()
+		s.last = &query.Response{
+			ID:         "q-retry",
+			Context:    settings.ContextMain,
+			SourceText: "hello world",
+			TargetLang: "zh-CN",
+			Translate:  []translate.Result{{Provider: "tr-ai", Label: "AI 模型", Text: "old"}},
+		}
+		s.mu.Unlock()
+
+		if err := s.Retry("tr-ai"); err != nil {
+			t.Fatalf("Retry: %v", err)
+		}
+		select {
+		case res := <-finalDone:
+			if len(res.Translate) != 1 || res.Translate[0].Text != "你好世界" {
+				t.Fatalf("retry result = %+v, want 你好世界", res.Translate)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for streaming Retry to finish")
+		}
+		select {
+		case <-presentDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for final present()")
+		}
+		mu.Lock()
+		gotPartials := partials
+		gotPartialPresent := partialPresent
+		mu.Unlock()
+		if gotPartials == 0 {
+			t.Error("expected at least one streaming partial event during Retry")
+		}
+		if gotPartialPresent != 0 {
+			t.Errorf("present() called %d times during streaming partials, want 0", gotPartialPresent)
+		}
+		// Only the final emit calls present(); none of the partial chunks should.
+		if got := presentCalls.Load(); got != 1 {
+			t.Errorf("present() called %d times, want 1 (final emit only)", got)
+		}
+	})
+
+	t.Run("superseded retry is cancelled and never overwrites newer query", func(t *testing.T) {
+		started := make(chan struct{}, 1)
+		canceled := make(chan struct{}, 1)
+		release := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Drain request body and flush SSE headers so net/http monitors client disconnect.
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			select {
+			case <-r.Context().Done():
+				select {
+				case canceled <- struct{}{}:
+				default:
+				}
+			case <-release:
+			}
+		}))
+		defer func() {
+			close(release)
+			srv.Close()
+		}()
+
+		store := testStore(t)
+		if _, err := store.Update(func(c *settings.Config) {
+			c.Translate = []settings.Provider{{
+				ID:       "tr-slow",
+				Category: settings.CatTranslate,
+				Kind:     "openai",
+				Label:    "AI 模型",
+				Enabled:  true,
+				APIKey:   "sk-test",
+				BaseURL:  srv.URL,
+				Model:    "gpt-4o-mini",
+			}}
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		var resultEvents atomic.Int32
+		s := New(store, nil, nil, "1.0.0")
+		s.onEvent = func(name string, _ ...any) {
+			if name == EventResult {
+				resultEvents.Add(1)
+			}
+		}
+		s.mu.Lock()
+		s.last = &query.Response{
+			ID:         "q-old",
+			Context:    settings.ContextMain,
+			SourceText: "stale",
+			TargetLang: "zh-CN",
+		}
+		s.mu.Unlock()
+
+		if err := s.Retry("tr-slow"); err != nil {
+			t.Fatalf("Retry: %v", err)
+		}
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for retry HTTP request")
+		}
+
+		// A newer query in the same scope supersedes and cancels the retry.
+		_, _, newerCancel := s.beginRun(settings.ContextMain)
+		defer newerCancel()
+
+		select {
+		case <-canceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("superseded retry context was not cancelled")
+		}
+		time.Sleep(50 * time.Millisecond)
+		if got := resultEvents.Load(); got != 0 {
+			t.Errorf("superseded retry emitted %d result events, want 0", got)
+		}
+	})
+}
+
+func TestRetryOCRCancelsWhenSuperseded(t *testing.T) {
+	started := make(chan struct{}, 1)
+	canceled := make(chan struct{}, 1)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-r.Context().Done():
+			select {
+			case canceled <- struct{}{}:
+			default:
+			}
+		case <-release:
+		}
+	}))
+	defer func() {
+		close(release)
+		srv.Close()
+	}()
+
+	store := testStore(t)
+	if _, err := store.Update(func(c *settings.Config) {
+		c.OCR = []settings.Provider{{
+			ID:       "ocr-slow",
+			Category: settings.CatOCR,
+			Kind:     "vision",
+			Label:    "视觉大模型",
+			Enabled:  true,
+			APIKey:   "sk-test",
+			BaseURL:  srv.URL,
+			Model:    "gpt-4o-mini",
+		}}
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var resultEvents atomic.Int32
+	s := New(store, nil, nil, "1.0.0")
+	s.capture.setCrop([]byte{0x89, 'P', 'N', 'G'})
+	s.onEvent = func(name string, _ ...any) {
+		if name == EventResult {
+			resultEvents.Add(1)
+		}
+	}
+	s.mu.Lock()
+	s.last = &query.Response{
+		ID:      "ocr-1",
+		Context: settings.ContextScreenshot,
+		Mode:    "screenshot",
+	}
+	s.mu.Unlock()
+
+	if err := s.RetryOCR("ocr-slow"); err != nil {
+		t.Fatalf("RetryOCR: %v", err)
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for RetryOCR HTTP request")
+	}
+
+	_, _, newerCancel := s.beginRun(settings.ContextScreenshot)
+	defer newerCancel()
+
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("superseded RetryOCR context was not cancelled")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := resultEvents.Load(); got != 0 {
+		t.Errorf("superseded RetryOCR emitted %d result events, want 0", got)
 	}
 }

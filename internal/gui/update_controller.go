@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"transdict/internal/l10n"
@@ -77,6 +78,44 @@ type updateNotice struct {
 	release *update.Release
 }
 
+// updateController isolates update check and download state behind its own
+// mutex so Service never couples updater progress with query or window locks.
+type updateController struct {
+	mu       sync.Mutex
+	updating bool
+	notice   *updateNotice
+	state    string
+	errMsg   string
+	done     int64
+	total    int64
+	cancel   context.CancelFunc
+}
+
+func (u *updateController) infoLocked(current string) UpdateInfo {
+	info := UpdateInfo{
+		Current:  current,
+		State:    u.state,
+		Message:  u.errMsg,
+		Received: u.done,
+		Total:    u.total,
+	}
+	if info.State == "" {
+		info.State = updateIdle
+	}
+	if u.notice != nil {
+		info.Version = u.notice.version
+		info.URL = u.notice.url
+		info.Notes = u.notice.notes
+	}
+	if info.Total > 0 {
+		info.Percent = int(info.Received * 100 / info.Total)
+		if info.Percent > 100 {
+			info.Percent = 100
+		}
+	}
+	return info
+}
+
 // updateSource resolves 更新源地址: an empty field means the official release
 // feed, because an app that ships with a release pipeline can name its own
 // feed. A custom address still wins, which is what a fork needs.
@@ -126,17 +165,17 @@ func (s *Service) AutoCheck() {
 // UpdateInfo answers the update window. It is also emitted as
 // EventUpdateChanged after every change.
 func (s *Service) UpdateInfo() UpdateInfo {
-	s.updateMu.Lock()
-	defer s.updateMu.Unlock()
-	return s.updateInfoLocked()
+	s.updater.mu.Lock()
+	defer s.updater.mu.Unlock()
+	return s.updater.infoLocked(s.version)
 }
 
 // OpenUpdateWindow raises the window that shows the remembered release. The
 // settings page calls it after its own check found something newer.
 func (s *Service) OpenUpdateWindow() {
-	s.updateMu.Lock()
-	known := s.notice != nil
-	s.updateMu.Unlock()
+	s.updater.mu.Lock()
+	known := s.updater.notice != nil
+	s.updater.mu.Unlock()
 	if !known {
 		return
 	}
@@ -155,12 +194,12 @@ func (s *Service) HideUpdate() {
 // reads it, and the window goes away. A manual check still reports it, so the
 // choice can be changed.
 func (s *Service) SkipUpdate() {
-	s.updateMu.Lock()
+	s.updater.mu.Lock()
 	version := ""
-	if s.notice != nil {
-		version = s.notice.version
+	if s.updater.notice != nil {
+		version = s.updater.notice.version
 	}
-	s.updateMu.Unlock()
+	s.updater.mu.Unlock()
 	if version != "" {
 		s.skipVersion(version)
 	}
@@ -170,9 +209,9 @@ func (s *Service) SkipUpdate() {
 // CancelUpdate stops a download in progress. The partial file is removed by
 // Download; the window returns to its 立即更新 state with a short notice.
 func (s *Service) CancelUpdate() {
-	s.updateMu.Lock()
-	cancel := s.cancelUpdate
-	s.updateMu.Unlock()
+	s.updater.mu.Lock()
+	cancel := s.updater.cancel
+	s.updater.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
@@ -182,13 +221,13 @@ func (s *Service) CancelUpdate() {
 // newest one first when the window was opened without a check. It answers as
 // soon as the download starts; the window follows EventUpdateChanged.
 func (s *Service) StartUpdate() error {
-	s.updateMu.Lock()
-	if s.updating {
-		s.updateMu.Unlock()
+	s.updater.mu.Lock()
+	if s.updater.updating {
+		s.updater.mu.Unlock()
 		return errors.New("更新正在下载，请稍候")
 	}
-	notice := s.notice
-	s.updateMu.Unlock()
+	notice := s.updater.notice
+	s.updater.mu.Unlock()
 
 	if notice == nil {
 		cfg := s.cfg.Get()
@@ -200,27 +239,27 @@ func (s *Service) StartUpdate() error {
 			return errors.New("已是最新版本")
 		}
 		s.noteRelease(rel)
-		s.updateMu.Lock()
-		notice = s.notice
-		s.updateMu.Unlock()
+		s.updater.mu.Lock()
+		notice = s.updater.notice
+		s.updater.mu.Unlock()
 	}
 	if notice == nil {
 		return errors.New("没有可安装的版本")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), downloadBudget)
-	s.updateMu.Lock()
-	if s.updating {
-		s.updateMu.Unlock()
+	s.updater.mu.Lock()
+	if s.updater.updating {
+		s.updater.mu.Unlock()
 		cancel()
 		return errors.New("更新正在下载，请稍候")
 	}
-	s.updating = true
-	s.updateState = updateDownloading
-	s.updateErr = ""
-	s.updateDone, s.updateTotal = 0, 0
-	s.cancelUpdate = cancel
-	s.updateMu.Unlock()
+	s.updater.updating = true
+	s.updater.state = updateDownloading
+	s.updater.errMsg = ""
+	s.updater.done, s.updater.total = 0, 0
+	s.updater.cancel = cancel
+	s.updater.mu.Unlock()
 
 	s.emitUpdate()
 	s.show(WindowUpdate, true)
@@ -234,10 +273,10 @@ func (s *Service) StartUpdate() error {
 func (s *Service) downloadAndInstall(ctx context.Context, cancel context.CancelFunc, notice *updateNotice) {
 	defer cancel()
 	defer func() {
-		s.updateMu.Lock()
-		s.updating = false
-		s.cancelUpdate = nil
-		s.updateMu.Unlock()
+		s.updater.mu.Lock()
+		s.updater.updating = false
+		s.updater.cancel = nil
+		s.updater.mu.Unlock()
 	}()
 
 	asset := update.ChooseAsset(notice.release, runtime.GOOS, runtime.GOARCH)
@@ -255,9 +294,9 @@ func (s *Service) downloadAndInstall(ctx context.Context, cancel context.CancelF
 	log.Printf("transdict: 下载 %s 到 %s", notice.version, path)
 
 	err = update.Download(ctx, *asset, path, func(done, total int64) {
-		s.updateMu.Lock()
-		s.updateDone, s.updateTotal = done, total
-		s.updateMu.Unlock()
+		s.updater.mu.Lock()
+		s.updater.done, s.updater.total = done, total
+		s.updater.mu.Unlock()
 		s.emitUpdate()
 	})
 	if err != nil {
@@ -294,7 +333,9 @@ func (s *Service) downloadAndInstall(ctx context.Context, cancel context.CancelF
 	// its first page.
 	go func() {
 		time.Sleep(3 * time.Second)
-		s.wails.Quit()
+		if s.wails != nil {
+			s.wails.Quit()
+		}
 	}()
 	// The helper waits for this process to exit before it touches the files,
 	// so a Quit that is held up would leave the update half-applied while the
@@ -309,13 +350,13 @@ func (s *Service) downloadAndInstall(ctx context.Context, cancel context.CancelF
 // through the same source as 检查更新 so a custom feed keeps working, and uses
 // the remembered release when there is one.
 func (s *Service) OpenUpdatePage() error {
-	s.updateMu.Lock()
-	if s.notice != nil && s.notice.url != "" {
-		url := s.notice.url
-		s.updateMu.Unlock()
-		return s.wails.Browser.OpenURL(url)
+	s.updater.mu.Lock()
+	if s.updater.notice != nil && s.updater.notice.url != "" {
+		rawURL := s.updater.notice.url
+		s.updater.mu.Unlock()
+		return s.openURL(rawURL)
 	}
-	s.updateMu.Unlock()
+	s.updater.mu.Unlock()
 
 	cfg := s.cfg.Get()
 	rel, err := s.latest(updateSource(cfg.UpdateURL), cfg.IncludeBeta, checkBudget)
@@ -325,7 +366,7 @@ func (s *Service) OpenUpdatePage() error {
 	if rel == nil || rel.URL == "" {
 		return errors.New("没有可用的发布页")
 	}
-	return s.wails.Browser.OpenURL(rel.URL)
+	return s.openURL(rel.URL)
 }
 
 // fetchReport is the one network answer each check turns into a report and,
@@ -357,77 +398,52 @@ func (s *Service) latest(source string, includeBeta bool, budget time.Duration) 
 // download keeps its own state: a periodic check must not reset the bar it is
 // filling.
 func (s *Service) noteRelease(rel *update.Release) {
-	s.updateMu.Lock()
-	if s.updating {
-		s.updateMu.Unlock()
+	s.updater.mu.Lock()
+	if s.updater.updating {
+		s.updater.mu.Unlock()
 		return
 	}
-	s.notice = &updateNotice{
+	s.updater.notice = &updateNotice{
 		version: rel.Version,
 		url:     rel.URL,
 		notes:   clipNotes(rel.Notes),
 		release: rel,
 	}
-	s.updateState = updateIdle
-	s.updateErr = ""
-	s.updateDone, s.updateTotal = 0, 0
-	s.updateMu.Unlock()
+	s.updater.state = updateIdle
+	s.updater.errMsg = ""
+	s.updater.done, s.updater.total = 0, 0
+	s.updater.mu.Unlock()
 	s.emitUpdate()
 }
 
 // forgetRelease drops a notice the source no longer reports, so a stale window
 // cannot offer a version that has been withdrawn.
 func (s *Service) forgetRelease() {
-	s.updateMu.Lock()
-	if s.updating || s.notice == nil {
-		s.updateMu.Unlock()
+	s.updater.mu.Lock()
+	if s.updater.updating || s.updater.notice == nil {
+		s.updater.mu.Unlock()
 		return
 	}
-	s.notice = nil
-	s.updateState = updateIdle
-	s.updateErr = ""
-	s.updateDone, s.updateTotal = 0, 0
-	s.updateMu.Unlock()
+	s.updater.notice = nil
+	s.updater.state = updateIdle
+	s.updater.errMsg = ""
+	s.updater.done, s.updater.total = 0, 0
+	s.updater.mu.Unlock()
 	s.emitUpdate()
 }
 
-func (s *Service) updateInfoLocked() UpdateInfo {
-	info := UpdateInfo{
-		Current:  s.version,
-		State:    s.updateState,
-		Message:  s.updateErr,
-		Received: s.updateDone,
-		Total:    s.updateTotal,
-	}
-	if info.State == "" {
-		info.State = updateIdle
-	}
-	if s.notice != nil {
-		info.Version = s.notice.version
-		info.URL = s.notice.url
-		info.Notes = s.notice.notes
-	}
-	if info.Total > 0 {
-		info.Percent = int(info.Received * 100 / info.Total)
-		if info.Percent > 100 {
-			info.Percent = 100
-		}
-	}
-	return info
-}
-
 func (s *Service) setUpdateState(state, message string) {
-	s.updateMu.Lock()
-	s.updateState = state
-	s.updateErr = message
-	s.updateMu.Unlock()
+	s.updater.mu.Lock()
+	s.updater.state = state
+	s.updater.errMsg = message
+	s.updater.mu.Unlock()
 	s.emitUpdate()
 }
 
 // emitUpdate publishes a snapshot outside the lock: UpdateInfo takes it again,
 // and an event handler that calls back into the service must not deadlock.
 func (s *Service) emitUpdate() {
-	s.wails.Event.Emit(EventUpdateChanged, s.UpdateInfo())
+	s.emitEvent(EventUpdateChanged, s.UpdateInfo())
 }
 
 func (s *Service) checkUpdate(manual bool) {
@@ -462,13 +478,16 @@ func (s *Service) checkUpdate(manual bool) {
 }
 
 func (s *Service) skipVersion(version string) {
+	if s.cfg == nil {
+		return
+	}
 	if _, err := s.cfg.Update(func(c *settings.Config) { c.SkippedUpdate = version }); err != nil {
 		log.Printf("transdict: 记录忽略的更新版本: %v", err)
 	}
 }
 
 func (s *Service) clearSkipped() {
-	if s.cfg.Get().SkippedUpdate == "" {
+	if s.cfg == nil || s.cfg.Get().SkippedUpdate == "" {
 		return
 	}
 	if _, err := s.cfg.Update(func(c *settings.Config) { c.SkippedUpdate = "" }); err != nil {
@@ -478,6 +497,9 @@ func (s *Service) clearSkipped() {
 
 // inform shows one panel with one way to close it.
 func (s *Service) inform(title, body string) {
+	if s.wails == nil {
+		return
+	}
 	dialog := s.wails.Dialog.Info().SetTitle(title).SetMessage(body)
 	dialog.AddButton(l10n.T("好"))
 	dialog.Show()

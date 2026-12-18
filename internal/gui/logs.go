@@ -3,7 +3,6 @@ package gui
 import (
 	"errors"
 	"os"
-	"strings"
 
 	"transdict/internal/logging"
 )
@@ -15,32 +14,17 @@ func (s *Service) LogTail(lines int) string {
 	return tailOf(logging.Path(), lines)
 }
 
-// tailOf reads the last lines of a log file. The tail is capped both ways: a
-// caller asking for everything gets 300 lines, and the window's 600 is the
-// ceiling, because the debug view is for the most recent support case.
+// tailOf reads the last lines of a log file by seeking backwards from EOF via
+// logging.Tail instead of loading the entire log file into memory.
 func tailOf(path string, lines int) string {
-	if lines <= 0 {
-		lines = 300
-	}
-	if lines > 2000 {
-		lines = 2000
-	}
 	if path == "" {
 		return ""
 	}
-	data, err := os.ReadFile(path)
+	text, err := logging.Tail(path, lines)
 	if err != nil {
 		return ""
 	}
-	text := strings.TrimRight(string(data), "\r\n")
-	if text == "" {
-		return ""
-	}
-	all := strings.Split(text, "\n")
-	if len(all) > lines {
-		all = all[len(all)-lines:]
-	}
-	return strings.Join(all, "\n")
+	return text
 }
 
 // LogFile is the path the debug window's footer names, so a copied line can be

@@ -16,6 +16,9 @@ import (
 // PickDictFiles asks for .mdx files. Multi-select because dictionaries are
 // normally imported a shelf at a time.
 func (s *Service) PickDictFiles() ([]string, error) {
+	if s.wails == nil {
+		return nil, errors.New("application not attached")
+	}
 	paths, err := s.wails.Dialog.OpenFile().
 		SetMessage(l10n.T("导入词典")).
 		AddFilter(l10n.T("MDX 词典"), "*.mdx").

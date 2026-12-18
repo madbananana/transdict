@@ -10,8 +10,8 @@ import (
 	"testing"
 )
 
-// The webview has its own dictionary — frontend/src/i18n.ts, keyed by the
-// Chinese literal — and it is the authority for everything drawn inside the
+// The webview has its own dictionary — frontend/src/services/i18n.ts, keyed by
+// the Chinese literal — and it is the authority for everything drawn inside the
 // window. A t('…') call whose text is missing there fails silently in English
 // mode, which is how a fresh hint in the settings page slipped through.
 //
@@ -30,30 +30,45 @@ var tsCall = regexp.MustCompile(`\bt\('((?:[^'\\]|\\.)*)'[ \t]*[,)]`)
 func TestEveryWebviewPhraseHasAnEnglishEntry(t *testing.T) {
 	// This package lives in internal/l10n, so the sources are two levels up.
 	dir := filepath.Join("..", "..", "frontend", "src")
+	dictPath := filepath.Join(dir, "services", "i18n.ts")
 
-	keys, err := tableKeys(filepath.Join(dir, "i18n.ts"))
+	keys, err := tableKeys(dictPath)
 	if err != nil {
 		t.Fatalf("reading the dictionary: %v", err)
 	}
 	if len(keys) == 0 {
-		t.Fatal("no keys parsed from i18n.ts — the test has gone blind")
+		t.Fatal("no keys parsed from services/i18n.ts — the test has gone blind")
 	}
 
 	var missing []string
-	sources, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatalf("listing %s: %v", dir, err)
-	}
-	for _, entry := range sources {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".ts") && !strings.HasSuffix(entry.Name(), ".tsx") {
-			continue
-		}
-		if entry.Name() == "i18n.ts" {
-			continue
-		}
-		text, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+	err = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
-			t.Fatalf("reading %s: %v", entry.Name(), err)
+			return err
+		}
+		rel, rerr := filepath.Rel(dir, path)
+		if rerr != nil {
+			return rerr
+		}
+		relSlash := filepath.ToSlash(rel)
+		if d.IsDir() {
+			if relSlash == "test" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := d.Name()
+		if !strings.HasSuffix(name, ".ts") && !strings.HasSuffix(name, ".tsx") {
+			return nil
+		}
+		if strings.HasSuffix(name, ".test.ts") || strings.HasSuffix(name, ".test.tsx") {
+			return nil
+		}
+		if relSlash == "services/i18n.ts" || relSlash == "i18n.ts" {
+			return nil
+		}
+		text, rerr := os.ReadFile(path)
+		if rerr != nil {
+			return rerr
 		}
 		src := string(text)
 		for _, loc := range tsCall.FindAllStringSubmatchIndex(src, -1) {
@@ -64,12 +79,16 @@ func TestEveryWebviewPhraseHasAnEnglishEntry(t *testing.T) {
 				continue
 			}
 			line := 1 + strings.Count(src[:loc[0]], "\n")
-			missing = append(missing, entry.Name()+":"+strconv.Itoa(line)+" "+strconv.Quote(phrase))
+			missing = append(missing, relSlash+":"+strconv.Itoa(line)+" "+strconv.Quote(phrase))
 		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walking %s: %v", dir, err)
 	}
 	if len(missing) > 0 {
 		sort.Strings(missing)
-		t.Errorf("%d webview phrases have no entry in frontend/src/i18n.ts:\n%s",
+		t.Errorf("%d webview phrases have no entry in frontend/src/services/i18n.ts:\n%s",
 			len(missing), strings.Join(dedupe(missing), "\n"))
 	}
 }

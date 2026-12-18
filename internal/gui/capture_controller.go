@@ -7,6 +7,7 @@ import (
 	"log"
 	"math"
 	"strconv"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -36,31 +37,131 @@ type captureOverlay struct {
 	win   *application.WebviewWindow
 }
 
+// captureController isolates screenshot capture state (session, overlays,
+// mode flags, and last crop) from Service's general mutex. Overlay window
+// Hide/Close calls are ALWAYS performed after releasing mu to prevent
+// AppKit/Wails re-entrancy deadlocks.
+type captureController struct {
+	mu       sync.Mutex
+	session  string
+	overlays []captureOverlay
+	began    time.Time
+	lastCrop []byte
+	silent   bool
+	ocrOnly  bool
+}
+
+// takeOverlaysLocked snapshots overlay window pointers and clears active
+// session state. The caller must release c.mu before calling closeOverlays.
+func (c *captureController) takeOverlaysLocked() []*application.WebviewWindow {
+	if len(c.overlays) == 0 {
+		c.overlays = nil
+		c.session = ""
+		return nil
+	}
+	wins := make([]*application.WebviewWindow, 0, len(c.overlays))
+	for _, o := range c.overlays {
+		if o.win != nil {
+			wins = append(wins, o.win)
+		}
+	}
+	c.overlays = nil
+	c.session = ""
+	return wins
+}
+
+func closeOverlays(wins []*application.WebviewWindow) {
+	for _, w := range wins {
+		if w == nil {
+			continue
+		}
+		// Hide before closing. These windows sit at the screen-saver level, and a
+		// close that does not take effect leaves a dimmed, unclickable screen
+		// behind the result; hiding is synchronous, so the screen comes back even
+		// if the destroy is delayed.
+		w.Hide()
+		w.Close()
+	}
+}
+
+func (c *captureController) cropCopy() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.lastCrop) == 0 {
+		return nil
+	}
+	return append([]byte(nil), c.lastCrop...)
+}
+
+func (c *captureController) setCrop(crop []byte) {
+	c.mu.Lock()
+	c.lastCrop = append([]byte(nil), crop...)
+	c.mu.Unlock()
+}
+
 // Start freezes every display and covers each with a borderless selection
 // window. The user then drags a marquee on the frozen frame, which is what
 // makes the crop coordinates independent of window positioning.
 func (s *Service) Start() error {
-	if err := s.start(); err != nil {
+	if err := s.startCapture(false, false); err != nil {
 		s.fail(err)
 		return err
 	}
 	return nil
 }
 
-func (s *Service) start() error {
-	s.mu.Lock()
-	s.teardownLocked()
-	s.silent = false
-	s.ocrOnly = false
-	s.mu.Unlock()
+// StartSilent begins the same marquee flow but ends in the pasteboard: the crop
+// is recognized with the 静音 OCR services and copied, and no window opens.
+// It is the fastest way to lift text out of anything — a PDF, a video, a canvas.
+func (s *Service) StartSilent() error {
+	if err := s.startCapture(true, false); err != nil {
+		s.fail(err)
+		return err
+	}
+	return nil
+}
+
+// StartOCR is 截图 OCR: the same marquee as 截图翻译, but the result is the OCR
+// 窗口 — the picture with the lines found in it and the merged text — instead of
+// a translation. EasyDict's OCR menu entries all end in that preview.
+func (s *Service) StartOCR() error {
+	if err := s.startCapture(false, true); err != nil {
+		s.fail(err)
+		return err
+	}
+	return nil
+}
+
+func (s *Service) startCapture(silent, ocrOnly bool) error {
+	// Reset previous overlays and record the mode atomically BEFORE launching
+	// any overlay so a quick Commit() can never observe stale mode flags.
+	s.capture.mu.Lock()
+	prevWins := s.capture.takeOverlaysLocked()
+	s.capture.silent = silent
+	s.capture.ocrOnly = ocrOnly
+	s.capture.mu.Unlock()
+	closeOverlays(prevWins)
+
+	resetMode := func() {
+		s.capture.mu.Lock()
+		s.capture.silent = false
+		s.capture.ocrOnly = false
+		s.capture.mu.Unlock()
+	}
 
 	if !capture.ScreenAccess() {
+		resetMode()
 		askScreen.demand(s)
 		return errors.New("需要「屏幕录制」权限：请在 系统设置 → 隐私与安全性 → 录屏与系统录音 中打开 Transdict，然后重启应用")
 	}
 
+	if s.wails == nil {
+		resetMode()
+		return errors.New("未检测到显示器")
+	}
 	screens := s.wails.Screen.GetAll()
 	if len(screens) == 0 {
+		resetMode()
 		return errors.New("未检测到显示器")
 	}
 
@@ -77,11 +178,11 @@ func (s *Service) start() error {
 			placeOverlay(win, scr.Bounds)
 			overlays = append(overlays, captureOverlay{frame: i, win: win})
 		}
-		s.mu.Lock()
-		s.session = id
-		s.overlays = overlays
-		s.captureBegan = began
-		s.mu.Unlock()
+		s.capture.mu.Lock()
+		s.capture.session = id
+		s.capture.overlays = overlays
+		s.capture.began = began
+		s.capture.mu.Unlock()
 		for _, o := range overlays {
 			o.win.Show()
 		}
@@ -95,6 +196,7 @@ func (s *Service) start() error {
 
 	frames, err := capture.Displays()
 	if err != nil {
+		resetMode()
 		return fmt.Errorf("截屏失败，请检查屏幕录制权限: %w", err)
 	}
 	log.Printf("transdict: 截图: 冻结画面 %v", time.Since(began))
@@ -128,11 +230,11 @@ func (s *Service) start() error {
 		overlays = append(overlays, captureOverlay{frame: frame.Index, win: win})
 	}
 
-	s.mu.Lock()
-	s.session = id
-	s.overlays = overlays
-	s.captureBegan = began
-	s.mu.Unlock()
+	s.capture.mu.Lock()
+	s.capture.session = id
+	s.capture.overlays = overlays
+	s.capture.began = began
+	s.capture.mu.Unlock()
 	log.Printf("transdict: 截图: 覆盖层创建 %v", time.Since(began))
 
 	// The overlay reveals itself through CaptureReady once its frame has
@@ -222,22 +324,26 @@ func (s *Service) focusOverlay(overlays []captureOverlay, screens []*application
 // never reported ready: a frozen screen that cannot be dismissed is worse than
 // whatever the page looks like.
 func (s *Service) revealSession(id string) {
-	s.mu.Lock()
-	if s.session != id {
-		s.mu.Unlock()
+	s.capture.mu.Lock()
+	if s.capture.session != id {
+		s.capture.mu.Unlock()
 		return
 	}
-	wins := make([]*application.WebviewWindow, 0, len(s.overlays))
-	for _, o := range s.overlays {
-		wins = append(wins, o.win)
+	wins := make([]*application.WebviewWindow, 0, len(s.capture.overlays))
+	for _, o := range s.capture.overlays {
+		if o.win != nil {
+			wins = append(wins, o.win)
+		}
 	}
-	s.mu.Unlock()
+	s.capture.mu.Unlock()
 
 	for _, w := range wins {
 		w.Show()
 		w.Focus()
 	}
-	application.InvokeAsync(dock.Activate)
+	if s.wails != nil {
+		application.InvokeAsync(dock.Activate)
+	}
 }
 
 // CaptureReady is the overlay reporting that its frozen frame has decoded and
@@ -247,65 +353,37 @@ func (s *Service) revealSession(id string) {
 // asks; this is the user's own shortcut, so taking focus is the promise rather
 // than an interruption.
 func (s *Service) CaptureReady(frameIndex int) {
-	s.mu.Lock()
-	session := s.session
+	s.capture.mu.Lock()
+	session := s.capture.session
+	began := s.capture.began
 	wins := make([]*application.WebviewWindow, 0, 1)
-	for _, o := range s.overlays {
-		if o.frame == frameIndex {
+	for _, o := range s.capture.overlays {
+		if o.frame == frameIndex && o.win != nil {
 			wins = append(wins, o.win)
 		}
 	}
-	s.mu.Unlock()
+	s.capture.mu.Unlock()
 	if session == "" {
 		return
 	}
-	s.mu.Lock()
-	began := s.captureBegan
-	s.mu.Unlock()
 	log.Printf("transdict: 截图: 覆盖层就绪 %v", time.Since(began))
 
 	for _, w := range wins {
 		w.Show()
 		w.Focus()
 	}
-	application.InvokeAsync(dock.Activate)
+	if s.wails != nil {
+		application.InvokeAsync(dock.Activate)
+	}
 	log.Printf("transdict: 截图: 覆盖层显示 %v", time.Since(began))
-}
-
-// StartSilent begins the same marquee flow but ends in the pasteboard: the crop
-// is recognized with the 静音 OCR services and copied, and no window opens.
-// It is the fastest way to lift text out of anything — a PDF, a video, a canvas.
-func (s *Service) StartSilent() error {
-	if err := s.start(); err != nil {
-		s.fail(err)
-		return err
-	}
-	s.mu.Lock()
-	s.silent = true
-	s.mu.Unlock()
-	return nil
-}
-
-// StartOCR is 截图 OCR: the same marquee as 截图翻译, but the result is the OCR
-// 窗口 — the picture with the lines found in it and the merged text — instead of
-// a translation. EasyDict's OCR menu entries all end in that preview.
-func (s *Service) StartOCR() error {
-	if err := s.start(); err != nil {
-		s.fail(err)
-		return err
-	}
-	s.mu.Lock()
-	s.ocrOnly = true
-	s.mu.Unlock()
-	return nil
 }
 
 // FrameDataURL hands the overlay window its frozen display image, as the small
 // display copy rather than the lossless frame that OCR reads.
 func (s *Service) FrameDataURL(frameIndex int) (string, error) {
-	s.mu.Lock()
-	session := s.session
-	s.mu.Unlock()
+	s.capture.mu.Lock()
+	session := s.capture.session
+	s.capture.mu.Unlock()
 	if session == "" {
 		return "", errors.New("没有进行中的截图")
 	}
@@ -320,21 +398,22 @@ func (s *Service) FrameDataURL(frameIndex int) (string, error) {
 // coordinates (the frozen overlay) or to the display's points (the live
 // overlay).
 func (s *Service) Commit(frameIndex int, x, y, w, h int) error {
-	s.mu.Lock()
-	session := s.session
+	s.capture.mu.Lock()
+	session := s.capture.session
 	if session == "" {
-		s.mu.Unlock()
+		s.capture.mu.Unlock()
 		return errors.New("没有进行中的截图")
 	}
 	// The overlay comes down before the crop is decoded: cropping a Retina PNG
 	// costs ~70ms, and leaving the frozen screen up for it made the release look
 	// like it had not registered.
-	silent := s.silent
-	ocrOnly := s.ocrOnly
-	s.silent = false
-	s.ocrOnly = false
-	s.teardownLocked()
-	s.mu.Unlock()
+	silent := s.capture.silent
+	ocrOnly := s.capture.ocrOnly
+	s.capture.silent = false
+	s.capture.ocrOnly = false
+	wins := s.capture.takeOverlaysLocked()
+	s.capture.mu.Unlock()
+	closeOverlays(wins)
 
 	var crop []byte
 	var err error
@@ -355,9 +434,7 @@ func (s *Service) Commit(frameIndex int, x, y, w, h int) error {
 	}
 
 	s.shots.PutCrop(session, crop)
-	s.mu.Lock()
-	s.lastCrop = crop
-	s.mu.Unlock()
+	s.capture.setCrop(crop)
 
 	// 上一次截图区域: the next overlay offers D, which reuses this rectangle
 	// instead of asking for the same drag again.
@@ -396,6 +473,9 @@ func (s *Service) captureRegion(frameIndex, x, y, w, h int) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if s.wails == nil {
+		return nil, errors.New("缺少该显示器的截图")
+	}
 	screens := s.wails.Screen.GetAll()
 	for _, f := range frames {
 		if f.Index != frameIndex || frameIndex >= len(screens) {
@@ -419,9 +499,7 @@ func (s *Service) captureRegion(frameIndex, x, y, w, h int) ([]byte, error) {
 // name — and covering it is quicker than retyping the rest. The masked picture
 // becomes the crop, so the panel shows what was actually sent.
 func (s *Service) MaskAndRecognize(rects []capture.MaskRect) error {
-	s.mu.Lock()
-	crop := s.lastCrop
-	s.mu.Unlock()
+	crop := s.capture.cropCopy()
 	if len(crop) == 0 {
 		return errors.New("截图已过期，请重新截取")
 	}
@@ -429,9 +507,7 @@ func (s *Service) MaskAndRecognize(rects []capture.MaskRect) error {
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	s.lastCrop = masked
-	s.mu.Unlock()
+	s.capture.setCrop(masked)
 	s.run(query.Request{Context: settings.ContextScreenshot, Mode: "screenshot", Image: masked})
 	return nil
 }
@@ -451,29 +527,20 @@ func (s *Service) runSilent(crop []byte) {
 		ShowToast(l10n.T(msg))
 		return
 	}
-	if s.wails.Clipboard.SetText(text) {
+	if s.CopyText(text) {
 		ShowSuccessToast()
 	}
 	s.busy(settings.ContextSilentOCR,
 		"已复制 "+strconv.Itoa(utf8.RuneCountInString(text))+" 字")
 }
 
+// Cancel aborts any active capture session, resets both silent and ocrOnly
+// mode flags, and tears down overlays outside the mutex.
 func (s *Service) Cancel() {
-	s.mu.Lock()
-	s.silent = false
-	s.teardownLocked()
-	s.mu.Unlock()
-}
-
-func (s *Service) teardownLocked() {
-	for _, o := range s.overlays {
-		// Hide before closing. These windows sit at the screen-saver level, and a
-		// close that does not take effect leaves a dimmed, unclickable screen
-		// behind the result; hiding is synchronous, so the screen comes back even
-		// if the destroy is delayed.
-		o.win.Hide()
-		o.win.Close()
-	}
-	s.overlays = nil
-	s.session = ""
+	s.capture.mu.Lock()
+	s.capture.silent = false
+	s.capture.ocrOnly = false
+	wins := s.capture.takeOverlaysLocked()
+	s.capture.mu.Unlock()
+	closeOverlays(wins)
 }

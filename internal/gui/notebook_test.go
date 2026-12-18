@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -166,6 +167,37 @@ func TestSaveNotebookDoesNothingWhenOff(t *testing.T) {
 	s.saveNotebook(&query.Response{ID: "q1", SourceText: "hello"})
 	if _, err := os.Stat(filepath.Join(dir, notebookFile)); !os.IsNotExist(err) {
 		t.Error("生词本关闭时不应创建文件")
+	}
+}
+
+func TestClaimNotebookCapsMemoryAtMaxNotebookIDs(t *testing.T) {
+	s := &Service{}
+	for i := 0; i < maxNotebookIDs+250; i++ {
+		id := "id-" + strconv.Itoa(i)
+		if !s.claimNotebook(id) {
+			t.Fatalf("fresh id %s should be claimed", id)
+		}
+	}
+	s.mu.Lock()
+	size := s.notebook.len()
+	s.mu.Unlock()
+	if size != maxNotebookIDs {
+		t.Fatalf("notebook dedup set size = %d, want capped at %d", size, maxNotebookIDs)
+	}
+	// Recent IDs remain deduplicated.
+	recent := "id-" + strconv.Itoa(maxNotebookIDs+249)
+	if s.claimNotebook(recent) {
+		t.Errorf("recent id %s should still be deduplicated", recent)
+	}
+	// Earliest evicted ID is no longer retained and reclaiming keeps the cap.
+	if !s.claimNotebook("id-0") {
+		t.Error("evicted oldest id-0 should no longer be retained")
+	}
+	s.mu.Lock()
+	size = s.notebook.len()
+	s.mu.Unlock()
+	if size != maxNotebookIDs {
+		t.Errorf("size after reclaim = %d, want %d", size, maxNotebookIDs)
 	}
 }
 

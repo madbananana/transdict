@@ -35,6 +35,19 @@ func selectionQueriesOnSelect(cfg settings.Config) bool {
 	return cfg.MouseSelect && !cfg.QueryIconClickOnly
 }
 
+// stopMouseSelect cancels the selection watcher (if active) and tears down any
+// visible query icon, stopping both hide/key timers and disabling the icon tap.
+func (s *Service) stopMouseSelect() {
+	s.mu.Lock()
+	cancel := s.watchCancel
+	s.watchCancel = nil
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	s.hideQueryIcon()
+}
+
 // syncMouseSelect is a settings watcher, so flipping the switch in 通用 starts or
 // stops the watcher without a relaunch.
 func (s *Service) syncMouseSelect(cfg settings.Config) {
@@ -49,17 +62,15 @@ func (s *Service) syncMouseSelect(cfg settings.Config) {
 		return
 	}
 	if !wanted {
-		s.watchCancel()
+		cancel := s.watchCancel
 		s.watchCancel = nil
-		s.iconText = ""
-		if s.iconHide != nil {
-			s.iconHide.Stop()
-			s.iconHide = nil
-		}
 		s.mu.Unlock()
-		if w := s.window(WindowIcon); w != nil {
-			w.Hide()
+		if cancel != nil {
+			cancel()
 		}
+		// Tears down the query icon, stops both hide and key timers, and
+		// disables the native event tap so nothing leaks after turning off.
+		s.hideQueryIcon()
 		return
 	}
 

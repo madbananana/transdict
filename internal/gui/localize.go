@@ -131,6 +131,14 @@ func localizedTypes(in []settings.ServiceType) []settings.ServiceType {
 			for j, f := range t.Fields {
 				f.Label = l10n.T(f.Label)
 				f.Placeholder = l10n.T(f.Placeholder)
+				f.Note = l10n.T(f.Note)
+				if f.Options != nil {
+					f.Options = append([]settings.FieldOption(nil), f.Options...)
+					for k, opt := range f.Options {
+						opt.Label = l10n.T(opt.Label)
+						f.Options[k] = opt
+					}
+				}
 				t.Fields[j] = f
 			}
 		}

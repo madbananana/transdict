@@ -1,9 +1,12 @@
 package gui
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -208,7 +211,16 @@ func TestSaveCarriesEveryScalarField(t *testing.T) {
 		case reflect.Bool:
 			f.SetBool(!f.Bool())
 		case reflect.Int:
-			f.SetInt(f.Int() + 7)
+			switch fields.Type().Field(i).Name {
+			case "MaxHeightPct":
+				// Clamped to picker stops of 10 in [20, 100]; default is 100.
+				f.SetInt(80)
+			case "QueryIconMinLength":
+				// Clamped to picker stops of 10 in [0, 50]; default is 0.
+				f.SetInt(20)
+			default:
+				f.SetInt(f.Int() + 7)
+			}
 		}
 	}
 	if err := svc.Save(next); err != nil {
@@ -338,6 +350,21 @@ func TestVocabularyDirWritable(t *testing.T) {
 	if svc.VocabularyDirWritable(ro) {
 		t.Error("只读目录应报不可写")
 	}
+	// Non-existent child inside a read-only parent cannot be created.
+	if svc.VocabularyDirWritable(filepath.Join(ro, "words")) {
+		t.Error("只读父目录下未创建的子目录应报不可写")
+	}
+	// Unreadable parent triggers EACCES on os.Stat of a child path and must return false.
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		locked := filepath.Join(dir, "locked")
+		if err := os.Mkdir(locked, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+		if svc.VocabularyDirWritable(filepath.Join(locked, "words")) {
+			t.Error("无权限目录(EACCES)下的路径应报不可写")
+		}
+	}
 }
 
 func TestSaveCarriesAndClampsDetectOptimize(t *testing.T) {
@@ -456,5 +483,94 @@ func TestSelectModelChangesOneService(t *testing.T) {
 	}
 	if err := svc.SelectModel("missing", "o3-mini"); err != nil {
 		t.Errorf("未知 id 不应报错: %v", err)
+	}
+}
+
+func TestFetchModelsSupportsOCRVisionProvider(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"gpt-4o"},{"id":"gpt-4o-mini"}]}`))
+	}))
+	defer srv.Close()
+
+	store := testStore(t)
+	if _, err := store.Update(func(c *settings.Config) {
+		c.OCR = []settings.Provider{{
+			ID:       "ocr-vision-test",
+			Category: settings.CatOCR,
+			Kind:     "vision",
+			Label:    "视觉大模型",
+			Enabled:  true,
+			APIKey:   "sk-test",
+			BaseURL:  srv.URL + "/v1",
+			Model:    "gpt-4o-mini",
+		}}
+		c.Dict = []settings.Provider{{
+			ID:       "dict-test",
+			Category: settings.CatDict,
+			Kind:     "youdao",
+			Label:    "有道词典",
+			Enabled:  true,
+		}}
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := NewSettings(store, "")
+	models, err := svc.FetchModels("ocr-vision-test")
+	if err != nil {
+		t.Fatalf("FetchModels(ocr vision): %v", err)
+	}
+	if len(models) != 2 || models[0] != "gpt-4o" || models[1] != "gpt-4o-mini" {
+		t.Errorf("models = %v, want [gpt-4o gpt-4o-mini]", models)
+	}
+	if _, err := svc.FetchModels("dict-test"); err == nil {
+		t.Error("FetchModels on dict provider should return error")
+	}
+	if _, err := svc.FetchModels("does-not-exist"); err == nil {
+		t.Error("FetchModels on missing provider should return error")
+	}
+}
+
+func TestFallbackRandomIDNeverPanics(t *testing.T) {
+	seen := make(map[string]bool, 64)
+	for i := 0; i < 64; i++ {
+		id := fallbackRandomID()
+		if len(id) != 12 {
+			t.Fatalf("fallbackRandomID() len = %d (%q), want 12", len(id), id)
+		}
+		if seen[id] {
+			t.Fatalf("duplicate fallbackRandomID %q", id)
+		}
+		seen[id] = true
+	}
+}
+
+func TestImportConfigBytesValidatesAndNormalizes(t *testing.T) {
+	store := testStore(t)
+	s := &Service{cfg: store}
+
+	// Invalid proxy must be rejected.
+	if err := s.importConfigBytes([]byte(`{"targetLang":"en","proxy":"://bad-proxy"}`)); err == nil {
+		t.Error("invalid proxy should be rejected on import")
+	}
+	// Non-loopback plaintext update URL must be rejected.
+	if err := s.importConfigBytes([]byte(`{"targetLang":"en","updateURL":"http://example.com/r.json"}`)); err == nil {
+		t.Error("plaintext non-loopback updateURL should be rejected on import")
+	}
+	// Valid config succeeds and normalizes provider IDs/labels.
+	if err := s.importConfigBytes([]byte(`{"targetLang":"ja","httpPort":" 9123 ","translate":[{"kind":"google","enabled":true}]}`)); err != nil {
+		t.Fatalf("valid import failed: %v", err)
+	}
+	got := store.Get()
+	if got.TargetLang != "ja" || got.HTTPPort != "9123" {
+		t.Errorf("imported config = targetLang:%q httpPort:%q, want ja/9123", got.TargetLang, got.HTTPPort)
+	}
+	if len(got.Translate) == 0 || got.Translate[0].ID == "" {
+		t.Errorf("imported translate provider missing generated ID: %+v", got.Translate)
 	}
 }

@@ -10,6 +10,7 @@ import (
 
 	"transdict/internal/dict"
 	"transdict/internal/l10n"
+	"transdict/internal/localapi"
 	"transdict/internal/query"
 	"transdict/internal/settings"
 )
@@ -25,16 +26,53 @@ const notebookWriteFailed = "生词本写入失败，请重新选择目录。"
 // its fields.
 const notebookFile = "words.jsonl"
 
+// maxNotebookIDs bounds the in-memory dedup set so a long-running tray session
+// never leaks memory across thousands of queries.
+const maxNotebookIDs = 1000
+
+// boundedIDSet remembers at most max recent response IDs using FIFO ring
+// eviction so claim runs in O(1) time and O(max) memory.
+type boundedIDSet struct {
+	max   int
+	seen  map[string]struct{}
+	ring  []string
+	index int
+}
+
+func (b *boundedIDSet) claim(id string) bool {
+	limit := b.max
+	if limit <= 0 {
+		limit = maxNotebookIDs
+	}
+	if b.seen == nil {
+		b.seen = make(map[string]struct{})
+	}
+	if _, exists := b.seen[id]; exists {
+		return false
+	}
+	if len(b.ring) < limit {
+		b.ring = append(b.ring, id)
+	} else {
+		delete(b.seen, b.ring[b.index])
+		b.ring[b.index] = id
+		b.index = (b.index + 1) % limit
+	}
+	b.seen[id] = struct{}{}
+	return true
+}
+
+func (b *boundedIDSet) len() int { return len(b.seen) }
+
 // notebookEntry is EasyDict's VocabularyEntry JSON. translatedText is omitted
 // for sentence queries without a translation; dictionaryEntry is omitted when
 // the query carried no word result.
 type notebookEntry struct {
-	Text            string           `json:"text"`
-	SourceLanguage  string           `json:"sourceLanguage"`
-	TargetLanguage  string           `json:"targetLanguage"`
-	TranslatedText  string           `json:"translatedText,omitempty"`
-	Timestamp       string           `json:"timestamp"`
-	DictionaryEntry *dictionaryEntry `json:"dictionaryEntry,omitempty"`
+	Text            string                    `json:"text"`
+	SourceLanguage  string                    `json:"sourceLanguage"`
+	TargetLanguage  string                    `json:"targetLanguage"`
+	TranslatedText  string                    `json:"translatedText,omitempty"`
+	Timestamp       string                    `json:"timestamp"`
+	DictionaryEntry *localapi.DictionaryEntry `json:"dictionaryEntry,omitempty"`
 }
 
 // notebookTime is EasyDict's `yyyy-MM-dd'T'HH:mm:ssXXX`: local time with the
@@ -45,6 +83,9 @@ const notebookTime = "2006-01-02T15:04:05-07:00"
 // the same response id, so the id is claimed once: retrying one service must
 // not turn one query into two notebook lines.
 func (s *Service) saveNotebook(res *query.Response) {
+	if s.cfg == nil {
+		return
+	}
 	cfg := s.cfg.Get()
 	entry, ok := notebookRecord(cfg, res)
 	if !ok || !s.claimNotebook(res.ID) {
@@ -106,7 +147,7 @@ func notebookRecord(cfg settings.Config, res *query.Response) (notebookEntry, bo
 		return notebookEntry{}, false
 	}
 	translated := query.FirstTranslation(res)
-	dictEntry := dictionaryEntryFrom(res.Dict)
+	dictEntry := localapi.DictionaryEntryFrom(res.Dict)
 	if translated == "" && dictEntry == nil && !hasDictContent(res.Dict) {
 		return notebookEntry{}, false
 	}
@@ -142,12 +183,5 @@ func hasDictContent(results []dict.Result) bool {
 func (s *Service) claimNotebook(id string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.notebook == nil {
-		s.notebook = make(map[string]bool)
-	}
-	if s.notebook[id] {
-		return false
-	}
-	s.notebook[id] = true
-	return true
+	return s.notebook.claim(id)
 }

@@ -6,16 +6,14 @@ package gui
 
 import (
 	"context"
-	"image"
-	"net/http"
 	"sync"
-	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
 
 	"transdict/internal/capture"
 	"transdict/internal/history"
+	"transdict/internal/localapi"
 	"transdict/internal/query"
 	"transdict/internal/selection"
 	"transdict/internal/settings"
@@ -83,27 +81,15 @@ type Service struct {
 	// version is the build the user is running, which is the left-hand side of
 	// every 检查更新 answer.
 	version string
-	// updateMu and updating keep two clicks, or a prompt and the settings page,
-	// from downloading the same release at once.
-	updateMu sync.Mutex
-	updating bool
-	// notice is the release the update window presents; the download state
-	// beside it belongs to that release. All of it is guarded by updateMu.
-	notice       *updateNotice
-	updateState  string
-	updateErr    string
-	updateDone   int64
-	updateTotal  int64
-	cancelUpdate context.CancelFunc
 
-	mu       sync.Mutex
-	session  string
-	overlays []captureOverlay
-	// captureBegan is when the last capture started, for the timing lines that
-	// say where the wait between the shortcut and the frozen screen goes.
-	captureBegan time.Time
-	lastCrop     []byte
-	last         *query.Response
+	// Decomposed domain controllers.
+	capture captureController
+	updater updateController
+	icon    queryIconController
+
+	mu sync.Mutex
+	// last keeps the latest finished query response for LastResult/Retry/ReTranslate.
+	last *query.Response
 	// requestedPage is the settings tab an opener (关于, 历史) asked for. The
 	// window reads it when it mounts and a command names it when it is already
 	// open, because the click can land before or after the webview exists.
@@ -116,12 +102,6 @@ type Service struct {
 	// must not overwrite the newer answer.
 	runs      map[string]uint64
 	runCancel map[string]context.CancelFunc
-	// silent marks the pending capture as 静音 OCR: the crop is recognized and
-	// copied, and no result window opens.
-	silent bool
-	// ocrOnly marks the pending capture as 截图 OCR: the panel shows the text and
-	// stops there instead of translating it.
-	ocrOnly bool
 	// lastOCR keeps the newest recognized answer for the OCR 窗口 entry, which
 	// reopens it even after a later text query replaced s.last.
 	lastOCR *query.Response
@@ -137,32 +117,29 @@ type Service struct {
 	// maxPct is the 窗口最大高度百分比 already applied; the store is written on
 	// every window move, and only a change is worth re-capping the windows for.
 	maxPct int
-	// http is the running local API, nil while 启用 HTTP 服务 is off, and
-	// httpPort remembers the port it bound so a change restarts it.
-	http     *http.Server
-	httpPort string
-	// notebook holds the response ids already appended to the 生词本: a retry
-	// answers under the same id and must not write the query twice.
-	notebook map[string]bool
-	// iconText is what the 划词查询图标 will ask about when clicked, iconHide
-	// is the timer that takes the icon away if the user ignores it, iconRect is
-	// the button's frame, which the click tap compares against, and iconMoved is
-	// when the pointer was last checked against it. iconScroll is the wheel
-	// movement seen so far, iconShown is when the button last appeared (the
-	// grace period that keeps it from vanishing on the first mouse move), and
-	// iconKeyTimer is the beat a plain key press gets.
-	iconText     string
-	iconEditable bool
-	iconHide     *time.Timer
-	iconRect     image.Rectangle
-	iconMoved    time.Time
-	iconShown    time.Time
-	iconScroll   float64
-	iconKeyTimer *time.Timer
+	// api delegates loopback HTTP integration to internal/localapi with
+	// serialized Start/Stop/Sync lifecycle.
+	api *localapi.Server
+	// notebook tracks the bounded set of response ids already appended to 生词本:
+	// a retry answers under the same id and must not write the query twice.
+	notebook boundedIDSet
+
+	// Optional unit-test seams; nil in production.
+	onEvent         func(name string, data ...any)
+	mainVisibleHook func() bool
+	presentHook     func()
 }
 
 func New(cfg *settings.Store, shots *capture.Store, history *history.Store, version string) *Service {
-	return &Service{cfg: cfg, shots: shots, engine: query.New(cfg), history: history, version: version}
+	s := &Service{
+		cfg:     cfg,
+		shots:   shots,
+		engine:  query.New(cfg),
+		history: history,
+		version: version,
+	}
+	s.api = s.newLocalAPI()
+	return s
 }
 
 // Config exposes the current settings snapshot to bound methods without letting
@@ -197,6 +174,9 @@ func (s *Service) ShortcutProblems() []shortcut.Problem {
 //wails:ignore
 func (s *Service) Attach(app *application.App) {
 	s.wails = app
+	if app == nil {
+		return
+	}
 	// The record of who had the keyboard before us is built from activations,
 	// so the observer has to be in place before the first window opens.
 	selection.TrackFrontmostApps()
@@ -205,7 +185,7 @@ func (s *Service) Attach(app *application.App) {
 	acceptFirstMouseInViews()
 	s.cfg.Watch(s.syncMouseSelect)
 	s.syncMouseSelect(s.cfg.Get())
-	s.cfg.Watch(func(settings.Config) { s.wails.Event.Emit(EventConfig) })
+	s.cfg.Watch(func(settings.Config) { s.emitEvent(EventConfig) })
 	s.cfg.Watch(s.syncPin)
 	s.cfg.Watch(s.syncMaxHeight)
 	s.cfg.Watch(s.syncHTTPServer)

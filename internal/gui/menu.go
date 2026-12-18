@@ -27,5 +27,5 @@ const (
 //
 //wails:ignore
 func (s *Service) RunMenuAction(action string) {
-	s.wails.Event.Emit(EventMenuAction, MenuAction{Target: WindowMain, Action: action})
+	s.emitEvent(EventMenuAction, MenuAction{Target: WindowMain, Action: action})
 }

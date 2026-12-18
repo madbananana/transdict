@@ -1,14 +1,21 @@
 package cli
 
 import (
+	"errors"
+	"path/filepath"
 	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 
+	"transdict/internal/gui"
 	"transdict/internal/l10n"
 	"transdict/internal/selection"
 	"transdict/internal/settings"
+	"transdict/internal/shortcut"
 )
 
 // The default is the menu-bar app: a Dock tile is what the user opts into, and
@@ -250,6 +257,8 @@ func TestWakeCommandReadsOnlyKnownWindowNames(t *testing.T) {
 		"silent":    "silent",
 		"capture":   "capture",
 		"ocr":       "ocr",
+		"ocrwindow": "ocrwindow",
+		"logs":      "logs",
 		"update":    "update",
 	}
 	for arg, want := range cases {
@@ -266,6 +275,453 @@ func TestWakeCommandReadsOnlyKnownWindowNames(t *testing.T) {
 	} {
 		if got := wakeCommand(args); got != "main" {
 			t.Errorf("wakeCommand(%q) = %q, 期望默认 main", args, got)
+		}
+	}
+}
+
+func newTestStore(t *testing.T) *settings.Store {
+	t.Helper()
+	store, err := settings.NewStoreAt(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatalf("NewStoreAt: %v", err)
+	}
+	return store
+}
+
+func TestRegisterEventsIsIdempotent(t *testing.T) {
+	registerEvents()
+	registerEvents()
+}
+
+func TestAppAccelAndSameAppShortcuts(t *testing.T) {
+	cfg := settings.Default()
+	if got := appAccel(cfg, gui.ActRetry); got != "cmd+r" {
+		t.Errorf("default retry accel = %q, want cmd+r", got)
+	}
+	cfg.AppShortcuts = map[string]string{gui.ActRetry: "alt+r", gui.ActPin: ""}
+	if got := appAccel(cfg, gui.ActRetry); got != "alt+r" {
+		t.Errorf("rebound retry accel = %q, want alt+r", got)
+	}
+	if got := appAccel(cfg, gui.ActPin); got != "" {
+		t.Errorf("explicitly unbound pin accel = %q, want empty", got)
+	}
+	if got := appAccel(cfg, gui.ActCopy); got != settings.DefaultAppShortcuts()[gui.ActCopy] {
+		t.Errorf("omitted copy accel = %q, want default", got)
+	}
+
+	a := map[string]string{gui.ActRetry: "cmd+r", gui.ActPin: "cmd+p"}
+	b := map[string]string{gui.ActPin: "cmd+p", gui.ActRetry: "cmd+r"}
+	if !sameAppShortcuts(a, b) {
+		t.Error("identical app shortcut maps reported as different")
+	}
+	if sameAppShortcuts(a, map[string]string{gui.ActRetry: "cmd+r"}) {
+		t.Error("different lengths reported as same")
+	}
+	if sameAppShortcuts(a, map[string]string{gui.ActRetry: "alt+r", gui.ActPin: "cmd+p"}) {
+		t.Error("different values reported as same")
+	}
+}
+
+func TestCloneShortcutsDeepCopiesSlices(t *testing.T) {
+	if cloneShortcuts(nil) != nil {
+		t.Error("cloneShortcuts(nil) should be nil")
+	}
+	orig := map[string][]string{"input": {"alt+a", "cmd+a"}}
+	cloned := cloneShortcuts(orig)
+	cloned["input"][0] = "ctrl+a"
+	if orig["input"][0] != "alt+a" {
+		t.Error("mutating clone mutated original slice")
+	}
+}
+
+func TestBuildAppMenuStructureRelabelAndShortcutSync(t *testing.T) {
+	defer l10n.Set("zh-CN")
+	l10n.Set("zh-CN")
+
+	cfg := settings.Default()
+	root := application.NewMenu()
+	state := newAppMenuState(root, cfg)
+	state.addShortcutsSubmenu(root, cfg, appMenuActions{})
+	state.setLabel(nil, "ignored")
+	if state.menu.FindByLabel("快捷键") == nil {
+		t.Error("missing 快捷键 submenu")
+	}
+	if len(state.shortcutItems) != 15 {
+		t.Errorf("shortcutItems count = %d, want 15", len(state.shortcutItems))
+	}
+
+	// Unchanged shortcuts must not trigger an update.
+	if state.updateAppShortcuts(cfg) {
+		t.Error("unchanged AppShortcuts should return false")
+	}
+
+	// Rebind retry shortcut and verify update + apply.
+	cfg.AppShortcuts[gui.ActRetry] = "alt+r"
+	if !state.updateAppShortcuts(cfg) {
+		t.Error("changed AppShortcuts should return true")
+	}
+	state.applyAppShortcuts(cfg)
+	want := application.NewMenuItem("probe").SetAccelerator("alt+r").GetAccelerator()
+	if got := state.shortcutItems[gui.ActRetry].GetAccelerator(); got != want {
+		t.Errorf("retry menu accelerator = %q, want %q", got, want)
+	}
+
+	// Language switch updates tracked menu labels.
+	l10n.Set("en")
+	state.relabel()
+	if got := state.shortcutItems[gui.ActRetry].Label(); got != l10n.T("重试") {
+		t.Errorf("relabelled retry item = %q, want %q", got, l10n.T("重试"))
+	}
+
+	// Concurrent updateAppShortcuts must be race-free.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			c := settings.Default()
+			if i%2 == 0 {
+				c.AppShortcuts[gui.ActRetry] = "alt+r"
+			} else {
+				c.AppShortcuts[gui.ActRetry] = "cmd+r"
+			}
+			state.updateAppShortcuts(c)
+		}(i)
+	}
+	wg.Wait()
+}
+
+func TestToggleSelectWithToastFlipsSettingAndNotifies(t *testing.T) {
+	defer l10n.Set("zh-CN")
+	l10n.Set("zh-CN")
+
+	store := newTestStore(t)
+	var messages []string
+	notify := func(msg string) { messages = append(messages, msg) }
+
+	toggleSelectWithToast(store, notify)
+	if !store.Get().MouseSelect {
+		t.Fatal("first toggle should turn MouseSelect on")
+	}
+	toggleSelectWithToast(store, notify)
+	if store.Get().MouseSelect {
+		t.Fatal("second toggle should turn MouseSelect off")
+	}
+	if len(messages) != 2 || messages[0] != "已开启划词翻译" || messages[1] != "已关闭划词翻译" {
+		t.Errorf("toasts = %v, want [已开启划词翻译 已关闭划词翻译]", messages)
+	}
+}
+
+func TestTrayStyleTrackerConcurrent(t *testing.T) {
+	tracker := &trayStyleTracker{style: settings.MenuBarIconRounded}
+	if tracker.changed(settings.MenuBarIconRounded) {
+		t.Error("same style should report unchanged")
+	}
+	if !tracker.changed(settings.MenuBarIconSquare) {
+		t.Error("different style should report changed")
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if i%2 == 0 {
+				tracker.changed(settings.MenuBarIconRounded)
+			} else {
+				tracker.changed(settings.MenuBarIconSquare)
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+func TestApplyOutboundHandlesValidAndInvalidProxy(t *testing.T) {
+	cfg := settings.Default()
+	cfg.Proxy = ""
+	cfg.Timeout = 15
+	applyOutbound(cfg)
+
+	cfg.Proxy = "://bad-proxy"
+	applyOutbound(cfg)
+}
+
+func TestWatchRuntimeConfigDiffsAndIsRaceFree(t *testing.T) {
+	defer l10n.Set("zh-CN")
+	l10n.Set("zh-CN")
+
+	store := newTestStore(t)
+	var (
+		outboundCalls  atomic.Int32
+		selectionCalls atomic.Int32
+		shortcutCalls  atomic.Int32
+		trayHideCalls  atomic.Int32
+		langCalls      atomic.Int32
+		themeCalls     atomic.Int32
+		dockCalls      atomic.Int32
+	)
+
+	watchRuntimeConfig(store, runtimeWatchHooks{
+		applyOutbound:      func(settings.Config) { outboundCalls.Add(1) },
+		configureSelection: func(settings.Config) { selectionCalls.Add(1) },
+		bindShortcuts:      func() { shortcutCalls.Add(1) },
+		setTrayHidden:      func(bool) { trayHideCalls.Add(1) },
+		emitUILang:         func(string) { langCalls.Add(1) },
+		emitTheme:          func(string) { themeCalls.Add(1) },
+		setDock:            func(bool) { dockCalls.Add(1) },
+	})
+
+	if outboundCalls.Load() != 1 || selectionCalls.Load() != 1 || shortcutCalls.Load() != 1 {
+		t.Fatalf("initial hooks not invoked: outbound=%d sel=%d shortcuts=%d",
+			outboundCalls.Load(), selectionCalls.Load(), shortcutCalls.Load())
+	}
+
+	// Unrelated change (Pinned) should not re-trigger any hook.
+	if _, err := store.Update(func(c *settings.Config) { c.Pinned = !c.Pinned }); err != nil {
+		t.Fatal(err)
+	}
+	if shortcutCalls.Load() != 1 || outboundCalls.Load() != 1 || themeCalls.Load() != 0 {
+		t.Fatalf("unrelated update triggered hooks: shortcuts=%d outbound=%d theme=%d",
+			shortcutCalls.Load(), outboundCalls.Load(), themeCalls.Load())
+	}
+
+	// Targeted changes should fire each corresponding hook once.
+	if _, err := store.Update(func(c *settings.Config) {
+		c.Timeout = 25
+		c.ForceCopy = !c.ForceCopy
+		c.Shortcuts[settings.SlotInput] = []string{"alt+shift+a"}
+		c.HideMenuBarIcon = true
+		c.UILang = "en"
+		c.Theme = "dark"
+		c.ShowInDock = true
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if outboundCalls.Load() != 2 {
+		t.Errorf("outboundCalls = %d, want 2", outboundCalls.Load())
+	}
+	if selectionCalls.Load() != 2 {
+		t.Errorf("selectionCalls = %d, want 2", selectionCalls.Load())
+	}
+	if shortcutCalls.Load() != 2 {
+		t.Errorf("shortcutCalls = %d, want 2", shortcutCalls.Load())
+	}
+	if trayHideCalls.Load() != 1 {
+		t.Errorf("trayHideCalls = %d, want 1", trayHideCalls.Load())
+	}
+	if langCalls.Load() != 1 {
+		t.Errorf("langCalls = %d, want 1", langCalls.Load())
+	}
+	if themeCalls.Load() != 1 {
+		t.Errorf("themeCalls = %d, want 1", themeCalls.Load())
+	}
+	if dockCalls.Load() != 1 {
+		t.Errorf("dockCalls = %d, want 1", dockCalls.Load())
+	}
+
+	// Concurrent store updates under -race must not trigger data races.
+	var wg sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, _ = store.Update(func(c *settings.Config) {
+				if i%2 == 0 {
+					c.Theme = "light"
+					c.ShowInDock = false
+					c.HideMenuBarIcon = false
+				} else {
+					c.Theme = "dark"
+					c.ShowInDock = true
+					c.HideMenuBarIcon = true
+				}
+			})
+		}(i)
+	}
+	wg.Wait()
+}
+
+type stubIPCTarget struct {
+	mu       sync.Mutex
+	called   []string
+	failErr  error
+	updated  chan struct{}
+	problems []shortcut.Problem
+}
+
+func (s *stubIPCTarget) record(name string) {
+	s.mu.Lock()
+	s.called = append(s.called, name)
+	s.mu.Unlock()
+}
+
+func (s *stubIPCTarget) OpenMain()                     { s.record("main") }
+func (s *stubIPCTarget) OpenInput()                    { s.record("input") }
+func (s *stubIPCTarget) OpenSettings()                 { s.record("settings") }
+func (s *stubIPCTarget) OpenHistory()                  { s.record("history") }
+func (s *stubIPCTarget) OpenLogs()                     { s.record("logs") }
+func (s *stubIPCTarget) OpenAbout()                    { s.record("about") }
+func (s *stubIPCTarget) OpenFeedbackPage() error       { s.record("feedback"); return s.failErr }
+func (s *stubIPCTarget) TogglePin() bool               { s.record("pin"); return true }
+func (s *stubIPCTarget) ClipboardQuery() error         { s.record("clipboard"); return s.failErr }
+func (s *stubIPCTarget) CatchSelection() error         { s.record("select"); return s.failErr }
+func (s *stubIPCTarget) WordUnderCursor() error        { s.record("odict"); return s.failErr }
+func (s *stubIPCTarget) ReplaceSelection() error       { s.record("replace"); return s.failErr }
+func (s *stubIPCTarget) PolishReplaceSelection() error { s.record("polish"); return s.failErr }
+func (s *stubIPCTarget) StartSilent() error            { s.record("silent"); return s.failErr }
+func (s *stubIPCTarget) StartOCR() error               { s.record("ocrshot"); return s.failErr }
+func (s *stubIPCTarget) ClipboardOCR() error           { s.record("ocr"); return s.failErr }
+func (s *stubIPCTarget) OpenLastOCR() error            { s.record("ocrwindow"); return s.failErr }
+func (s *stubIPCTarget) Start() error                  { s.record("capture"); return s.failErr }
+func (s *stubIPCTarget) SetShortcutProblems(p []shortcut.Problem) {
+	s.mu.Lock()
+	s.problems = p
+	s.mu.Unlock()
+}
+func (s *stubIPCTarget) CheckUpdateNow() {
+	s.record("update")
+	if s.updated != nil {
+		select {
+		case s.updated <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func TestDispatchIPCCommandRoutesEveryCommand(t *testing.T) {
+	// Nil target must be a safe no-op.
+	dispatchIPCCommand("main", nil)
+	startIPCListener(nil, nil)
+
+	cmds := []string{
+		"input", "settings", "history", "clipboard", "select", "odict",
+		"replace", "polish", "silent", "ocr", "ocrwindow", "logs", "capture",
+		"update", "main", "unknown-fallback",
+	}
+
+	for _, fail := range []error{nil, errors.New("boom")} {
+		stub := &stubIPCTarget{failErr: fail, updated: make(chan struct{}, 1)}
+		ch := make(chan string, len(cmds))
+		for _, cmd := range cmds {
+			ch <- cmd
+		}
+		close(ch)
+		serveIPCCommands(ch, stub)
+		select {
+		case <-stub.updated:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for async update command")
+		}
+		stub.mu.Lock()
+		got := len(stub.called)
+		stub.mu.Unlock()
+		if got != len(cmds) {
+			t.Errorf("fail=%v: dispatched %d commands, want %d", fail, got, len(cmds))
+		}
+	}
+}
+
+func TestCustomizeStandardMenusTranslatesAndRelabels(t *testing.T) {
+	defer l10n.Set("zh-CN")
+	l10n.Set("zh-CN")
+
+	appMenu := application.NewMenu()
+	appMenu.AddRole(application.EditMenu)
+	appMenu.AddRole(application.ViewMenu)
+	appMenu.AddRole(application.WindowMenu)
+	appMenu.AddRole(application.HelpMenu)
+
+	state := newAppMenuState(appMenu, settings.Default())
+	state.customizeStandardMenus(appMenu, appMenuActions{})
+
+	for _, label := range []string{"编辑", "显示", "窗口", "帮助"} {
+		if appMenu.FindByLabel(label) == nil {
+			t.Errorf("standard menu missing %q", label)
+		}
+	}
+	l10n.Set("en")
+	state.relabel()
+	for _, label := range []string{"Edit", "View", "Window", "Help"} {
+		if appMenu.FindByLabel(label) == nil {
+			t.Errorf("relabelled standard menu missing %q", label)
+		}
+	}
+}
+
+func TestBuildShortcutActionsAndRecordProblems(t *testing.T) {
+	stub := &stubIPCTarget{}
+	toggled := false
+	actions := buildShortcutActions(stub, func() { toggled = true })
+	actions.Capture()
+	actions.Input()
+	actions.Settings()
+	actions.Clipboard()
+	actions.SilentOCR()
+	actions.OCRShot()
+	actions.OCRClipboard()
+	actions.OCRWindow()
+	actions.Selection()
+	actions.ToggleSelect()
+	actions.Replace()
+	actions.Polish()
+	actions.ODict()
+
+	if !toggled {
+		t.Error("ToggleSelect callback did not fire")
+	}
+	if len(stub.called) != 12 {
+		t.Errorf("shortcut actions called = %d, want 12", len(stub.called))
+	}
+
+	problems := []shortcut.Problem{
+		{Accel: "", Err: "clear failed"},
+		{Accel: "alt+a", Err: "already registered"},
+	}
+	recordShortcutProblems(stub, problems)
+	if len(stub.problems) != 2 {
+		t.Errorf("recorded problems = %d, want 2", len(stub.problems))
+	}
+}
+
+func TestBuildTrayActionsAndCallbacks(t *testing.T) {
+	store := newTestStore(t)
+	for _, fail := range []error{nil, errors.New("boom")} {
+		stub := &stubIPCTarget{failErr: fail, updated: make(chan struct{}, 1)}
+		quitCalled := false
+		toggleCalled := false
+		act := buildTrayActions(store, stub, func() { quitCalled = true }, func() { toggleCalled = true })
+		act.quit()
+		act.capture()
+		act.captureOCR()
+		act.clipboardOCR()
+		act.ocrWindow()
+		act.silentOCR()
+		act.input()
+		act.toggleSelect()
+		act.selection()
+		act.clipboard()
+		act.replace()
+		act.polish()
+		act.odict()
+		act.history()
+		act.settings()
+		act.about()
+		act.feedback()
+		act.main()
+		act.pin()
+		act.update()
+		act.set(func(c *settings.Config) { c.Theme = "dark" })
+
+		select {
+		case <-stub.updated:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for tray update")
+		}
+		if !quitCalled || !toggleCalled {
+			t.Errorf("quit=%v toggle=%v, want both true", quitCalled, toggleCalled)
+		}
+		if store.Get().Theme != "dark" {
+			t.Errorf("theme = %q, want dark", store.Get().Theme)
 		}
 	}
 }

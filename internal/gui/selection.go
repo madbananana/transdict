@@ -26,8 +26,16 @@ var errTrust = errors.New("需要「辅助功能」权限：请在 系统设置 
 // internal/selection needs, so that package never imports Wails.
 type pasteboard struct{ s *Service }
 
-func (p pasteboard) Read() (string, bool) { return p.s.wails.Clipboard.Text() }
+func (p pasteboard) Read() (string, bool) {
+	if p.s == nil || p.s.wails == nil {
+		return "", false
+	}
+	return p.s.wails.Clipboard.Text()
+}
 func (p pasteboard) Write(text string) bool {
+	if p.s == nil || p.s.wails == nil {
+		return false
+	}
 	return p.s.wails.Clipboard.SetText(text)
 }
 
@@ -93,6 +101,9 @@ func (s *Service) yieldKeyboard() func() {
 	// Nothing to hand back to (the session began inside Transdict): hiding is
 	// the only way to expose whatever window sits underneath, and our windows
 	// come straight back once the text is in hand.
+	if s.wails == nil {
+		return func() {}
+	}
 	application.InvokeSync(func() { s.wails.Hide() })
 	deadline := time.Now().Add(500 * time.Millisecond)
 	for time.Now().Before(deadline) && selection.FrontmostIsSelf() {
@@ -126,7 +137,7 @@ func (s *Service) copySelection(mode, text string) {
 	if text == "" {
 		return
 	}
-	if !s.wails.Clipboard.SetText(text) {
+	if !s.CopyText(text) {
 		log.Print("transdict: 自动复制划词文本失败")
 	}
 }
@@ -171,7 +182,7 @@ func (s *Service) ReplaceWithText(text string) error {
 	if selection.FrontmostIsSelf() && !s.reactivateSource() {
 		return errors.New("请先回到要替换的应用")
 	}
-	return writeBack(s.cfg.Get(), s.wails.Clipboard.SetText, text)
+	return writeBack(s.cfg.Get(), s.CopyText, text)
 }
 
 // shouldWiden is 自动选中所有文本's gate: only an empty selection is widened,
@@ -245,7 +256,7 @@ func (s *Service) replaceWith(req query.Request) {
 		s.emit(res)
 		return
 	}
-	if err := writeBack(s.cfg.Get(), s.wails.Clipboard.SetText, answer); err != nil {
+	if err := writeBack(s.cfg.Get(), s.CopyText, answer); err != nil {
 		s.busy(settings.ContextReplace, err.Error())
 		return
 	}
@@ -335,6 +346,9 @@ func (s *Service) wordUnderPointer() (string, error) {
 		byIndex[f.Index] = f
 	}
 
+	if s.wails == nil {
+		return "", errors.New("鼠标不在任何显示器上")
+	}
 	dip := cursor
 	for i, scr := range s.wails.Screen.GetAll() {
 		b := scr.Bounds

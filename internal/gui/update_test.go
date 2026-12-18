@@ -1,10 +1,13 @@
 package gui
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"transdict/internal/update"
 )
 
 func serveRelease(t *testing.T, body string) *httptest.Server {
@@ -92,13 +95,15 @@ func TestUpdateSourceFallsBackToTheOfficialFeed(t *testing.T) {
 
 func TestUpdateInfoReportsTheDownloadAndTheRelease(t *testing.T) {
 	s := &Service{
-		version:     "1.0.0",
-		notice:      &updateNotice{version: "1.1.0", url: "https://example.test/r", notes: "notes"},
-		updateState: updateDownloading,
-		updateDone:  55,
-		updateTotal: 100,
+		version: "1.0.0",
+		updater: updateController{
+			notice: &updateNotice{version: "1.1.0", url: "https://example.test/r", notes: "notes"},
+			state:  updateDownloading,
+			done:   55,
+			total:  100,
+		},
 	}
-	info := s.updateInfoLocked()
+	info := s.UpdateInfo()
 	if info.Percent != 55 || info.Received != 55 || info.Total != 100 {
 		t.Errorf("进度 = %+v, want 55/100", info)
 	}
@@ -107,18 +112,67 @@ func TestUpdateInfoReportsTheDownloadAndTheRelease(t *testing.T) {
 	}
 
 	// A server that under-reports its length must not draw a bar past the track.
-	s.updateDone = 120
-	if got := s.updateInfoLocked().Percent; got != 100 {
+	s.updater.done = 120
+	if got := s.UpdateInfo().Percent; got != 100 {
 		t.Errorf("超出总长的百分比 = %d, want 100", got)
 	}
 }
 
 func TestUpdateInfoIsIdleWithoutANotice(t *testing.T) {
-	info := (&Service{version: "1.0.0"}).updateInfoLocked()
+	info := (&Service{version: "1.0.0"}).UpdateInfo()
 	if info.State != updateIdle || info.Version != "" || info.Percent != 0 {
 		t.Errorf("没有待安装版本时应为空闲状态: %+v", info)
 	}
 	if info.Current != "1.0.0" {
 		t.Errorf("当前版本 = %q, want 1.0.0", info.Current)
+	}
+}
+
+func TestUpdateControllerLifecycleNilSafe(t *testing.T) {
+	store := testStore(t)
+	var events []string
+	s := &Service{
+		cfg:     store,
+		version: "1.0.0",
+		onEvent: func(name string, _ ...any) { events = append(events, name) },
+	}
+
+	rel := &update.Release{Version: "1.2.0", URL: "https://example.test/v1.2.0", Notes: "changelog"}
+	s.noteRelease(rel)
+	if got := s.UpdateInfo(); got.Version != "1.2.0" || got.State != updateIdle {
+		t.Fatalf("after noteRelease: %+v", got)
+	}
+	if len(events) != 1 || events[0] != EventUpdateChanged {
+		t.Fatalf("events = %v, want [%s]", events, EventUpdateChanged)
+	}
+
+	// SkipUpdate persists SkippedUpdate and safely handles nil wails.
+	s.SkipUpdate()
+	if got := store.Get().SkippedUpdate; got != "1.2.0" {
+		t.Errorf("SkippedUpdate = %q, want 1.2.0", got)
+	}
+
+	// CancelUpdate invokes active cancel func safely.
+	ctx, cancel := context.WithCancel(context.Background())
+	s.updater.mu.Lock()
+	s.updater.updating = true
+	s.updater.cancel = cancel
+	s.updater.mu.Unlock()
+	if err := s.StartUpdate(); err == nil {
+		t.Error("concurrent StartUpdate should be rejected while updating")
+	}
+	s.CancelUpdate()
+	select {
+	case <-ctx.Done():
+	default:
+		t.Error("CancelUpdate did not cancel active download context")
+	}
+
+	s.updater.mu.Lock()
+	s.updater.updating = false
+	s.updater.mu.Unlock()
+	s.forgetRelease()
+	if got := s.UpdateInfo(); got.Version != "" {
+		t.Errorf("after forgetRelease: Version = %q, want empty", got.Version)
 	}
 }

@@ -7,25 +7,37 @@ package gui
 #cgo LDFLAGS: -framework CoreGraphics -framework CoreFoundation
 
 #include <CoreGraphics/CoreGraphics.h>
+#include <dispatch/dispatch.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <unistd.h>
 
-void guiIconMouseDown(double x, double y, int ownWindow);
+void guiIconMouseDown(double x, double y);
 void guiIconMouseMoved(double x, double y);
 void guiIconScrolled(double delta);
 void guiIconKeyDown(int keyCode, unsigned long long flags);
 
-static CFMachPortRef guiIconTap = NULL;
-// guiIconTapActive is the service's intent, kept separately: a tap that timed
+static pthread_mutex_t guiIconTapCreateMu = PTHREAD_MUTEX_INITIALIZER;
+static void * _Atomic guiIconTap = NULL;
+// guiIconTapActive is the service's intent, kept atomically: a tap that timed
 // out must be re-enabled only while the button is still on screen, not after it
 // was already withdrawn.
-static int guiIconTapActive = 0;
+static _Atomic int guiIconTapActive = 0;
+
+static void guiRunOnMainAsync(dispatch_block_t block) {
+	if (pthread_main_np()) {
+		block();
+		return;
+	}
+	dispatch_async(dispatch_get_main_queue(), block);
+}
 
 // guiPointOverOwnWindow answers whether the click landed on one of this app's
-// windows. It looks for a window of ours under the point instead of naming the
-// frontmost window there: the desktop wallpaper is a Dock-owned window that
-// CGWindowListCopyWindowInfo reports ahead of everything else, so "first window
-// containing the point" would call every click elsewhere.
-static int guiPointOverOwnWindow(CGPoint p) {
+// windows. It is invoked asynchronously from Go — never synchronously on the
+// CGEventTap callback thread — so WindowServer queries cannot stall or disable
+// the event tap.
+static int guiPointOverOwnWindow(double x, double y) {
+	CGPoint p = CGPointMake(x, y);
 	CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
 	if (list == NULL) {
 		return 0;
@@ -61,16 +73,20 @@ static int guiPointOverOwnWindow(CGPoint p) {
 // event monitor does while its pop button is visible.
 static CGEventRef guiIconTapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *info) {
 	if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
-		if (guiIconTap != NULL && guiIconTapActive) {
-			CGEventTapEnable(guiIconTap, true);
+		CFMachPortRef tap = (CFMachPortRef)atomic_load(&guiIconTap);
+		if (tap != NULL && atomic_load(&guiIconTapActive)) {
+			CGEventTapEnable(tap, true);
 		}
+		return event;
+	}
+	if (!atomic_load(&guiIconTapActive)) {
 		return event;
 	}
 	switch (type) {
 	case kCGEventLeftMouseDown:
 	case kCGEventRightMouseDown: {
 		CGPoint p = CGEventGetLocation(event);
-		guiIconMouseDown(p.x, p.y, guiPointOverOwnWindow(p));
+		guiIconMouseDown(p.x, p.y);
 		break;
 	}
 	case kCGEventMouseMoved: {
@@ -100,30 +116,53 @@ static CGEventRef guiIconTapCallback(CGEventTapProxy proxy, CGEventType type, CG
 // whether it is listening. A NULL port means 辅助功能 is not granted, and the
 // caller has to fall back to expiring the button on a timer.
 static int guiStartIconTap(void) {
-	if (guiIconTap == NULL) {
-		CGEventMask mask = CGEventMaskBit(kCGEventLeftMouseDown) | CGEventMaskBit(kCGEventRightMouseDown) |
-		                   CGEventMaskBit(kCGEventMouseMoved) | CGEventMaskBit(kCGEventScrollWheel) |
-		                   CGEventMaskBit(kCGEventKeyDown);
-		guiIconTap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap,
-		                              kCGEventTapOptionListenOnly, mask, guiIconTapCallback, NULL);
-		if (guiIconTap == NULL) {
-			return 0;
+	CFMachPortRef tap = (CFMachPortRef)atomic_load(&guiIconTap);
+	if (tap == NULL) {
+		pthread_mutex_lock(&guiIconTapCreateMu);
+		tap = (CFMachPortRef)atomic_load(&guiIconTap);
+		if (tap == NULL) {
+			CGEventMask mask = CGEventMaskBit(kCGEventLeftMouseDown) | CGEventMaskBit(kCGEventRightMouseDown) |
+			                   CGEventMaskBit(kCGEventMouseMoved) | CGEventMaskBit(kCGEventScrollWheel) |
+			                   CGEventMaskBit(kCGEventKeyDown);
+			tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap,
+			                       kCGEventTapOptionListenOnly, mask, guiIconTapCallback, NULL);
+			if (tap == NULL) {
+				pthread_mutex_unlock(&guiIconTapCreateMu);
+				return 0;
+			}
+			atomic_store(&guiIconTap, (void *)tap);
+			atomic_store(&guiIconTapActive, 1);
+			CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0);
+			pthread_mutex_unlock(&guiIconTapCreateMu);
+			if (src != NULL) {
+				guiRunOnMainAsync(^{
+					CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopCommonModes);
+					CFRelease(src);
+					CGEventTapEnable(tap, atomic_load(&guiIconTapActive) != 0);
+				});
+			}
+			return 1;
 		}
-		CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, guiIconTap, 0);
-		CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopCommonModes);
-		CFRelease(src);
+		pthread_mutex_unlock(&guiIconTapCreateMu);
 	}
-	guiIconTapActive = 1;
-	CGEventTapEnable(guiIconTap, true);
+	atomic_store(&guiIconTapActive, 1);
+	guiRunOnMainAsync(^{
+		CGEventTapEnable(tap, atomic_load(&guiIconTapActive) != 0);
+	});
 	return 1;
 }
 
 // guiStopIconTap keeps the port but stops listening, so no mouse move costs a
 // callback while no button is on screen. Re-enabling is cheap next time.
 static void guiStopIconTap(void) {
-	guiIconTapActive = 0;
-	if (guiIconTap != NULL) {
-		CGEventTapEnable(guiIconTap, false);
+	atomic_store(&guiIconTapActive, 0);
+	CFMachPortRef tap = (CFMachPortRef)atomic_load(&guiIconTap);
+	if (tap != NULL) {
+		guiRunOnMainAsync(^{
+			if (!atomic_load(&guiIconTapActive)) {
+				CGEventTapEnable(tap, false);
+			}
+		});
 	}
 }
 */
@@ -152,13 +191,17 @@ func startIconTap(s *Service) bool {
 // stopIconTap silences the tap while the button is away.
 func stopIconTap() { C.guiStopIconTap() }
 
+func defaultPointOverOwnWindow(x, y float64) bool {
+	return C.guiPointOverOwnWindow(C.double(x), C.double(y)) != 0
+}
+
 //export guiIconMouseDown
-func guiIconMouseDown(x C.double, y C.double, ownWindow C.int) {
+func guiIconMouseDown(x C.double, y C.double) {
 	iconTapSink.Lock()
 	s := iconTapSink.svc
 	iconTapSink.Unlock()
 	if s != nil {
-		s.iconClickedAt(float64(x), float64(y), ownWindow != 0)
+		s.iconClickedAt(float64(x), float64(y))
 	}
 }
 

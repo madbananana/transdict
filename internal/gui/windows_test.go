@@ -2,6 +2,7 @@ package gui
 
 import (
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
@@ -266,5 +267,147 @@ func TestFittedHeightKeepsTheTopEdge(t *testing.T) {
 			t.Errorf("%s: fittedHeight(%d,%d,%d,%d,%d) = %d, want %d",
 				c.name, c.content, c.floor, c.maxH, c.workBottom, c.top, got, c.want)
 		}
+	}
+}
+
+// Regression test for P0-2 streaming focus-stealing storm: emitPartial must
+// present the main window at most once when hidden, and never call present()
+// on subsequent SSE chunks once the window is already visible.
+func TestEmitPartialDoesNotStealFocusWhenVisible(t *testing.T) {
+	t.Run("hidden window presented once then quiet", func(t *testing.T) {
+		var visible atomic.Bool
+		var presentCalls atomic.Int32
+		var resultEvents atomic.Int32
+
+		s := &Service{
+			mainVisibleHook: func() bool { return visible.Load() },
+			presentHook: func() {
+				presentCalls.Add(1)
+				visible.Store(true)
+			},
+			onEvent: func(name string, _ ...any) {
+				if name == EventResult {
+					resultEvents.Add(1)
+				}
+			},
+		}
+
+		for i := 0; i < 10; i++ {
+			s.emitPartial(&query.Response{
+				ID:         "stream-1",
+				SourceText: "hello",
+				Partial:    true,
+			})
+		}
+
+		if got := resultEvents.Load(); got != 10 {
+			t.Errorf("EventResult emitted %d times, want 10", got)
+		}
+		if got := presentCalls.Load(); got != 1 {
+			t.Errorf("present() called %d times for hidden window, want exactly 1", got)
+		}
+	})
+
+	t.Run("already visible window never steals focus", func(t *testing.T) {
+		var presentCalls atomic.Int32
+		var resultEvents atomic.Int32
+
+		s := &Service{
+			mainVisibleHook: func() bool { return true },
+			presentHook:     func() { presentCalls.Add(1) },
+			onEvent: func(name string, _ ...any) {
+				if name == EventResult {
+					resultEvents.Add(1)
+				}
+			},
+		}
+
+		for i := 0; i < 10; i++ {
+			s.emitPartial(&query.Response{
+				ID:         "stream-2",
+				SourceText: "hello",
+				Partial:    true,
+			})
+		}
+
+		if got := resultEvents.Load(); got != 10 {
+			t.Errorf("EventResult emitted %d times, want 10", got)
+		}
+		if got := presentCalls.Load(); got != 0 {
+			t.Errorf("present() called %d times for visible window, want 0", got)
+		}
+	})
+}
+
+func TestNilWailsGuardsDoNotPanic(t *testing.T) {
+	store := testStore(t)
+	s := &Service{cfg: store}
+
+	s.Attach(nil)
+	s.OpenMain()
+	s.OpenInput()
+	s.OpenSettings()
+	s.OpenAbout()
+	s.OpenHistory()
+	s.OpenLogs()
+	s.SyncWindowTitles()
+	s.SetSettingsPage("general")
+	s.FitMain(300)
+	s.CloseSettings()
+	s.CloseOCR()
+	s.CloseLogs()
+	s.ClosePanel()
+	s.RunMenuAction(ActRetry)
+	s.showOCRPreview()
+	s.emitPartial(&query.Response{SourceText: "hi", Partial: true})
+	s.emit(&query.Response{SourceText: "hi"})
+
+	if s.CopyText("abc") {
+		t.Error("CopyText with nil wails should return false")
+	}
+	if got := s.ClipboardText(); got != "" {
+		t.Errorf("ClipboardText with nil wails = %q, want empty", got)
+	}
+	if _, err := s.PickDirectory(); err == nil {
+		t.Error("PickDirectory with nil wails should return error")
+	}
+	if _, err := s.ExportConfigFile(); err == nil {
+		t.Error("ExportConfigFile with nil wails should return error")
+	}
+	if _, err := s.ImportConfigFile(); err == nil {
+		t.Error("ImportConfigFile with nil wails should return error")
+	}
+	if _, err := s.PickBlockedApp(); err == nil {
+		t.Error("PickBlockedApp with nil wails should return error")
+	}
+	if _, err := s.PickDictFiles(); err == nil {
+		t.Error("PickDictFiles with nil wails should return error")
+	}
+	if _, err := s.SaveLogFile(); err == nil {
+		t.Error("SaveLogFile with nil wails should return error")
+	}
+}
+
+func TestPinAndResultFontControls(t *testing.T) {
+	store := testStore(t)
+	s := &Service{cfg: store}
+
+	if s.OCRWindowPinned() {
+		t.Error("OCR window should start unpinned")
+	}
+	if !s.SetOCRWindowPinned(true) || !s.OCRWindowPinned() {
+		t.Error("SetOCRWindowPinned(true) did not stick")
+	}
+	if !s.TogglePin() || !store.Get().Pinned {
+		t.Error("TogglePin should flip Pinned to true")
+	}
+	if s.TogglePin() || store.Get().Pinned {
+		t.Error("second TogglePin should flip Pinned back to false")
+	}
+	if err := s.SetResultFont("3"); err != nil || store.Get().ResultFont != "3" {
+		t.Errorf("SetResultFont(3) err=%v val=%q", err, store.Get().ResultFont)
+	}
+	if err := s.SetResultFont("9"); err == nil {
+		t.Error("invalid font size 9 should fail")
 	}
 }

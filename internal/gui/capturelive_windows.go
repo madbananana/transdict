@@ -36,6 +36,9 @@ func placeOverlay(win *application.WebviewWindow, bounds application.Rect) {
 // physical pixels, so the rectangle is scaled by the display's own factor and
 // offset into the virtual screen — no full-screen capture, only the selection.
 func captureLiveRegion(s *Service, frameIndex, x, y, w, h int) ([]byte, error) {
+	if s.wails == nil {
+		return nil, errors.New("capture: no such display")
+	}
 	screens := s.wails.Screen.GetAll()
 	if frameIndex < 0 || frameIndex >= len(screens) {
 		return nil, errors.New("capture: no such display")

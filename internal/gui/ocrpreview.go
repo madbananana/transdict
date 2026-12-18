@@ -48,7 +48,7 @@ func previewOf(res *query.Response) OCRPreview {
 // window is hidden rather than destroyed between shows, so a second recognition
 // would otherwise leave the first picture on screen.
 func (s *Service) showOCRPreview() {
-	s.wails.Event.Emit(EventCommand, "ocr-preview")
+	s.emitEvent(EventCommand, "ocr-preview")
 	s.show(WindowOCR, true)
 }
 

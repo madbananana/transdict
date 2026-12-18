@@ -4,6 +4,7 @@ import (
 	"image"
 	"log"
 	"math"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -58,6 +59,43 @@ const (
 // selection is exactly what the button is for.
 const keyCodeC = 8
 
+// Testable hooks for platform event tap and window hit-testing.
+var (
+	iconTapStart       = startIconTap
+	iconTapStop        = stopIconTap
+	pointOverOwnWindow = defaultPointOverOwnWindow
+)
+
+// queryIconController encapsulates the floating 划词查询图标 state and timers
+// behind its own mutex so dismissing or stopping mouse selection always cleans
+// up every timer and the native event tap atomically.
+type queryIconController struct {
+	mu       sync.Mutex
+	text     string
+	editable bool
+	hide     *time.Timer
+	rect     image.Rectangle
+	moved    time.Time
+	shown    time.Time
+	scroll   float64
+	keyTimer *time.Timer
+}
+
+// resetLocked stops both timers and clears active button state.
+func (c *queryIconController) resetLocked() {
+	if c.hide != nil {
+		c.hide.Stop()
+		c.hide = nil
+	}
+	if c.keyTimer != nil {
+		c.keyTimer.Stop()
+		c.keyTimer = nil
+	}
+	c.text = ""
+	c.editable = false
+	c.scroll = 0
+}
+
 // queryIconWanted answers whether a selection earns an icon: the switch is on,
 // it has at least 最小字符长度 characters, and its language is not the one the
 // user excluded (简体中文 by default, because a Chinese highlight next to the
@@ -97,21 +135,14 @@ func (s *Service) showQueryIcon(text string, editable bool) {
 	w.SetPosition(x, y)
 	w.SetSize(queryIconSize, queryIconSize)
 
-	s.mu.Lock()
-	if s.iconHide != nil {
-		s.iconHide.Stop()
-		s.iconHide = nil
-	}
-	if s.iconKeyTimer != nil {
-		s.iconKeyTimer.Stop()
-		s.iconKeyTimer = nil
-	}
-	s.iconText = text
-	s.iconEditable = editable
-	s.iconScroll = 0
-	s.iconMoved = time.Time{}
-	s.iconShown = time.Now()
-	s.mu.Unlock()
+	s.icon.mu.Lock()
+	s.icon.resetLocked()
+	s.icon.text = text
+	s.icon.editable = editable
+	s.icon.moved = time.Time{}
+	s.icon.shown = time.Now()
+	s.icon.rect = image.Rect(x, y, x+queryIconSize, y+queryIconSize)
+	s.icon.mu.Unlock()
 
 	w.Show()
 	w.SetAlwaysOnTop(true)
@@ -119,49 +150,55 @@ func (s *Service) showQueryIcon(text string, editable bool) {
 	// The button never activates: the user is still in the middle of a sentence
 	// somewhere else, and a click on it must not take the keyboard away.
 	acceptFirstMouseInViews()
-	s.mu.Lock()
-	s.iconRect = image.Rect(x, y, x+queryIconSize, y+queryIconSize)
-	s.mu.Unlock()
 	// The tap is what withdraws the button: a click elsewhere, the pointer
 	// leaving, a scroll, a key. Without it — 辅助功能 not granted — the lifetime
 	// timer is the only way the button ever leaves.
-	if !startIconTap(s) {
-		s.mu.Lock()
-		s.iconHide = time.AfterFunc(queryIconLifetime, s.hideQueryIcon)
-		s.mu.Unlock()
+	if !iconTapStart(s) {
+		s.icon.mu.Lock()
+		if s.icon.text != "" {
+			s.icon.hide = time.AfterFunc(queryIconLifetime, s.hideQueryIcon)
+		}
+		s.icon.mu.Unlock()
 	}
 }
 
 // iconClickedAt answers a left or right mouse down anywhere. The event tap
-// thread calls it, so the dismissal runs on its own goroutine: the click the
-// user is making must not wait for a window to hide. A click that lands on one
-// of our own windows is not "elsewhere" — opening a result menu or the panel
-// while the button waits is no reason to take the button away.
-func (s *Service) iconClickedAt(x, y float64, ownWindow bool) {
-	s.mu.Lock()
-	active := s.iconText != ""
-	rect := s.iconRect
-	s.mu.Unlock()
-	if !active || ownWindow || image.Pt(int(x), int(y)).In(rect) {
+// thread calls it, so both window hit-testing (CGWindowListCopyWindowInfo) and
+// dismissal run asynchronously on a goroutine: the CGEventTap callback returns
+// immediately and can never block or time out the WindowServer event stream.
+func (s *Service) iconClickedAt(x, y float64) {
+	s.icon.mu.Lock()
+	active := s.icon.text != ""
+	rect := s.icon.rect
+	s.icon.mu.Unlock()
+	if !active || image.Pt(int(x), int(y)).In(rect) {
 		return
 	}
-	go s.hideQueryIcon()
+	go func() {
+		// A click that lands on one of our own windows is not "elsewhere" —
+		// opening a result menu or the panel while the button waits is no
+		// reason to take the button away.
+		if pointOverOwnWindow(x, y) {
+			return
+		}
+		s.hideQueryIcon()
+	}()
 }
 
 // iconMovedTo watches the pointer while the button is visible. Moving more than
 // queryIconReach away from it is the commonest way the button should go: the
 // user finished with the selection and is doing something else.
 func (s *Service) iconMovedTo(x, y float64) {
-	s.mu.Lock()
-	active := s.iconText != ""
-	rect := s.iconRect
+	s.icon.mu.Lock()
+	active := s.icon.text != ""
+	rect := s.icon.rect
 	now := time.Now()
-	due := now.Sub(s.iconMoved) >= queryIconMoveInterval
+	due := now.Sub(s.icon.moved) >= queryIconMoveInterval
 	if due {
-		s.iconMoved = now
+		s.icon.moved = now
 	}
-	grace := now.Sub(s.iconShown) < queryIconGrace
-	s.mu.Unlock()
+	grace := now.Sub(s.icon.shown) < queryIconGrace
+	s.icon.mu.Unlock()
 	if !active || !due || grace {
 		return
 	}
@@ -181,11 +218,11 @@ func iconInReach(rect image.Rectangle, x, y float64) bool {
 
 // iconScrolled adds wheel movement up; past queryIconScroll the button goes.
 func (s *Service) iconScrolled(delta float64) {
-	s.mu.Lock()
-	s.iconScroll += math.Abs(delta)
-	over := s.iconScroll > queryIconScroll
-	active := s.iconText != ""
-	s.mu.Unlock()
+	s.icon.mu.Lock()
+	s.icon.scroll += math.Abs(delta)
+	over := s.icon.scroll > queryIconScroll
+	active := s.icon.text != ""
+	s.icon.mu.Unlock()
 	if active && over {
 		go s.hideQueryIcon()
 	}
@@ -229,45 +266,33 @@ func modifierKey(code int) bool {
 func (s *Service) iconKeyDown(keyCode int, flags uint64) {
 	switch iconKeyActionFor(keyCode, flags) {
 	case iconKeyDismiss:
-		s.mu.Lock()
-		active := s.iconText != ""
-		s.mu.Unlock()
+		s.icon.mu.Lock()
+		active := s.icon.text != ""
+		s.icon.mu.Unlock()
 		if active {
 			go s.hideQueryIcon()
 		}
 	case iconKeyDismissSoon:
-		s.mu.Lock()
-		if s.iconText == "" {
-			s.mu.Unlock()
+		s.icon.mu.Lock()
+		if s.icon.text == "" {
+			s.icon.mu.Unlock()
 			return
 		}
-		if s.iconKeyTimer != nil {
-			s.iconKeyTimer.Stop()
+		if s.icon.keyTimer != nil {
+			s.icon.keyTimer.Stop()
 		}
-		s.iconKeyTimer = time.AfterFunc(queryIconKeyDelay, s.hideQueryIcon)
-		s.mu.Unlock()
+		s.icon.keyTimer = time.AfterFunc(queryIconKeyDelay, s.hideQueryIcon)
+		s.icon.mu.Unlock()
 	}
 }
 
-// hideQueryIcon withdraws the button and forgets what it would have asked.
+// hideQueryIcon withdraws the button, stops both dismissal timers, disables the
+// native event tap, and forgets what the button would have asked.
 func (s *Service) hideQueryIcon() {
-	s.mu.Lock()
-	if s.iconHide != nil {
-		s.iconHide.Stop()
-		s.iconHide = nil
-	}
-	if s.iconKeyTimer != nil {
-		s.iconKeyTimer.Stop()
-		s.iconKeyTimer = nil
-	}
-	s.iconText = ""
-	s.iconEditable = false
-	s.iconScroll = 0
-	s.mu.Unlock()
-	stopIconTap()
-	if s.wails == nil {
-		return
-	}
+	s.icon.mu.Lock()
+	s.icon.resetLocked()
+	s.icon.mu.Unlock()
+	iconTapStop()
 	if w := s.window(WindowIcon); w != nil {
 		w.Hide()
 	}
@@ -276,10 +301,10 @@ func (s *Service) hideQueryIcon() {
 // IconQuery is the button itself: the text was captured by the watcher, so the
 // click only has to ask. It is a bound method so the icon window can call it.
 func (s *Service) IconQuery() error {
-	s.mu.Lock()
-	text := s.iconText
-	editable := s.iconEditable
-	s.mu.Unlock()
+	s.icon.mu.Lock()
+	text := s.icon.text
+	editable := s.icon.editable
+	s.icon.mu.Unlock()
 	s.hideQueryIcon()
 	if text == "" {
 		return nil

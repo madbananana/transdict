@@ -5,9 +5,11 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"net/url"
+	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"transdict/internal/autostart"
@@ -15,7 +17,6 @@ import (
 	"transdict/internal/l10n"
 	"transdict/internal/langs"
 	"transdict/internal/logging"
-	"transdict/internal/netp"
 	"transdict/internal/ocr"
 	"transdict/internal/settings"
 	"transdict/internal/translate"
@@ -50,17 +51,32 @@ func (s *SettingsService) FetchModels(id string) ([]string, error) {
 			if p.ID != id {
 				continue
 			}
-			prov, err := translate.New(p)
-			if err != nil {
-				return nil, err
-			}
-			lister, ok := prov.(translate.ModelLister)
-			if !ok {
-				return nil, errors.New("此服务不支持从云端获取模型")
-			}
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			return lister.ListModels(ctx)
+			switch p.Category {
+			case settings.CatOCR:
+				prov, err := ocr.New(p)
+				if err != nil {
+					return nil, err
+				}
+				lister, ok := prov.(ocr.ModelLister)
+				if !ok {
+					return nil, errors.New("此服务不支持从云端获取模型")
+				}
+				return lister.ListModels(ctx)
+			case settings.CatTranslate:
+				prov, err := translate.New(p)
+				if err != nil {
+					return nil, err
+				}
+				lister, ok := prov.(translate.ModelLister)
+				if !ok {
+					return nil, errors.New("此服务不支持从云端获取模型")
+				}
+				return lister.ListModels(ctx)
+			default:
+				return nil, errors.New("此服务不支持从云端获取模型")
+			}
 		}
 	}
 	return nil, errors.New("服务不存在")
@@ -89,20 +105,44 @@ func (s *SettingsService) RevealLogs() error { return logging.Reveal() }
 func (s *SettingsService) Languages() []langs.Lang { return localizedLangs(langs.All()) }
 
 // VocabularyDirWritable is 生词本's 所选目录不可写。warning. A path that does not
-// exist yet stays usable: the notebook creates the folder on the first write,
-// so probing here must not treat "not created" as "cannot create".
+// exist yet stays usable only when its nearest existing ancestor directory is
+// writable; permission errors (EACCES) and non-directories always return false.
 func (s *SettingsService) VocabularyDirWritable(dir string) bool {
 	dir = strings.TrimSpace(dir)
 	if dir == "" {
 		return true
 	}
 	info, err := os.Stat(dir)
-	if err != nil {
-		return true
+	if err == nil {
+		if !info.IsDir() {
+			return false
+		}
+		return probeDirWritable(dir)
 	}
-	if !info.IsDir() {
+	if !errors.Is(err, os.ErrNotExist) {
 		return false
 	}
+	cur := filepath.Clean(dir)
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		cur = parent
+		pInfo, pErr := os.Stat(cur)
+		if pErr == nil {
+			if !pInfo.IsDir() {
+				return false
+			}
+			return probeDirWritable(cur)
+		}
+		if !errors.Is(pErr, os.ErrNotExist) {
+			return false
+		}
+	}
+}
+
+func probeDirWritable(dir string) bool {
 	f, err := os.CreateTemp(dir, ".transdict-write-*")
 	if err != nil {
 		return false
@@ -192,65 +232,13 @@ func (s *SettingsService) SetWindowOption(role, option string, on bool) error {
 // Save normalizes and persists the whole configuration. The settings page edits
 // a working copy, so a rejected save leaves the store untouched.
 func (s *SettingsService) Save(next settings.Config) error {
-	if strings.TrimSpace(next.TargetLang) == "" {
-		return errors.New("目标语言不能为空")
-	}
-	next.TargetLang = strings.TrimSpace(next.TargetLang)
-	next.SourceLang = strings.TrimSpace(next.SourceLang)
-	next.Proxy = strings.TrimSpace(next.Proxy)
-	// The proxy is validated before the write: a typo saved to disk would
-	// otherwise take every online service down with it on the next launch.
-	if err := netp.Check(next.Proxy); err != nil {
-		return err
-	}
-	// A hand-edited file can carry any number, and one that says "wait nine
-	// hours" would hang the panel rather than configure it.
-	next.Timeout = settings.ClampTimeout(next.Timeout)
-	port, portErr := settings.NormalizeHTTPPort(next.HTTPPort)
-	if portErr != nil {
-		return portErr
-	}
-	next.HTTPPort = port
-	next.UpdateURL = strings.TrimSpace(next.UpdateURL)
-	next.VocabularyDir = strings.TrimSpace(next.VocabularyDir)
-	next.FirstLang = strings.TrimSpace(next.FirstLang)
-	next.SecondLang = strings.TrimSpace(next.SecondLang)
-	if next.FirstLang != "" && next.FirstLang == next.SecondLang {
-		return errors.New("第一语言不能与第二语言相同")
-	}
-	// The page can only send the three known names; anything else is a hand
-	// edit, and an unknown mode would silently stop 语种识别 from doing anything.
-	next.DetectOptimize = strings.TrimSpace(next.DetectOptimize)
-	switch next.DetectOptimize {
-	case settings.DetectOptimizeGoogle, settings.DetectOptimizeBaidu:
-	default:
-		next.DetectOptimize = settings.DetectOptimizeNone
-	}
+	cur := s.cfg.Get()
 	// 菜单栏图标 is set from the tray, which this page has no control for: a save
 	// must carry whatever the menu chose instead of a copy the page loaded earlier.
-	next.MenuBarIconStyle = s.cfg.Get().MenuBarIconStyle
-	// 隐藏菜单栏图标 takes away the only always-visible entry of an accessory
-	// app: EasyDict refuses the save unless 输入翻译 or 划词翻译 can summon it.
-	if next.HideMenuBarIcon && !hasEntryShortcut(next) {
-		return errors.New("隐藏菜单栏图标前，请先给「输入翻译」或「划词翻译」设置快捷键")
-	}
-	// The Anki endpoint is a URL without a path; a trailing slash would be sent
-	// to AnkiConnect verbatim ("/") and answer 404.
-	next.AnkiEndpoint = strings.TrimRight(strings.TrimSpace(next.AnkiEndpoint), "/")
-	next.AnkiDeck = strings.TrimSpace(next.AnkiDeck)
-	next.AnkiModel = strings.TrimSpace(next.AnkiModel)
-	for i := range next.AnkiMappings {
-		next.AnkiMappings[i].Field = strings.TrimSpace(next.AnkiMappings[i].Field)
-		next.AnkiMappings[i].Template = strings.TrimSpace(next.AnkiMappings[i].Template)
-	}
-	// The update source is checked for a scheme here rather than left to fail
-	// later: a typo would otherwise surface as "无法连接更新源" forever, with no
-	// hint that the address never was one.
-	if next.UpdateURL != "" {
-		u, err := url.Parse(next.UpdateURL)
-		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-			return errors.New("更新源需要是一个 http(s) 地址")
-		}
+	next.MenuBarIconStyle = cur.MenuBarIconStyle
+
+	if err := settings.ValidateAndNormalize(&next); err != nil {
+		return err
 	}
 	next.OCR = normalize(next.OCR, settings.CatOCR)
 	next.Translate = normalize(next.Translate, settings.CatTranslate)
@@ -260,106 +248,25 @@ func (s *SettingsService) Save(next settings.Config) error {
 	// The login item is applied before anything is written: a config that claims
 	// 开机自启 while the system refused it is a promise the app cannot keep, and
 	// the checkbox would light up again on the next launch.
-	if next.LoginItem != s.cfg.Get().LoginItem {
+	if next.LoginItem != cur.LoginItem {
 		if err := autostart.Set(next.LoginItem); err != nil {
 			return err
 		}
 	}
 
 	_, err := s.cfg.Update(func(c *settings.Config) {
-		c.OCR = next.OCR
-		c.Translate = next.Translate
-		c.Dict = next.Dict
-		c.TTS = next.TTS
-		c.SourceLang = next.SourceLang
-		c.TargetLang = next.TargetLang
-		c.FirstLang = next.FirstLang
-		c.SecondLang = next.SecondLang
-		c.DetectOptimize = next.DetectOptimize
-		c.Shortcuts = next.Shortcuts
-		c.AppShortcuts = settings.WithAppShortcutDefaults(next.AppShortcuts)
-		c.Selections = next.Selections
-		c.Theme = next.Theme
-		c.UILang = next.UILang
-		c.Proxy = next.Proxy
-		c.Timeout = next.Timeout
-		c.UpdateURL = next.UpdateURL
-		c.AutoUpdate = next.AutoUpdate
-		c.IncludeBeta = next.IncludeBeta
-		c.TTSAuto = next.TTSAuto
-		c.DefaultTTS = next.DefaultTTS
-		c.ResultFont = next.ResultFont
-		c.SaveHistory = next.SaveHistory
-		c.VocabularyNotebook = next.VocabularyNotebook
-		c.VocabularyDir = next.VocabularyDir
-		c.AnkiEnabled = next.AnkiEnabled
-		c.AnkiEndpoint = next.AnkiEndpoint
-		c.AnkiDeck = next.AnkiDeck
-		c.AnkiModel = next.AnkiModel
-		c.AnkiMappings = append([]settings.AnkiMapping(nil), next.AnkiMappings...)
-		c.AutoPin = next.AutoPin
-		c.MouseSelect = next.MouseSelect
-		c.Blocklist = next.Blocklist
-		c.HideSameLang = next.HideSameLang
-		c.AutoCopy = next.AutoCopy
-		c.AutoCopySelect = next.AutoCopySelect
-		c.AutoCopyOCR = next.AutoCopyOCR
-		c.PreferYoudaoWord = next.PreferYoudaoWord
-		c.AutoPronounceWord = next.AutoPronounceWord
-		c.AutoShowQueryIcon = next.AutoShowQueryIcon
-		c.QueryIconClickOnly = next.QueryIconClickOnly
-		c.QueryIconMinLength = next.QueryIconMinLength
-		c.ClassicalMinLength = next.ClassicalMinLength
-		c.QueryIconExcludeLang = next.QueryIconExcludeLang
-		c.OCRTextNormalize = next.OCRTextNormalize
-		c.EnableYoudaoOCR = next.EnableYoudaoOCR
-		c.HideScreenshotTip = next.HideScreenshotTip
-		c.AutoQueryPaste = next.AutoQueryPaste
-		c.AutoQueryTyping = next.AutoQueryTyping
-		c.AutoQueryOCR = next.AutoQueryOCR
-		c.ClearInputOnQuery = next.ClearInputOnQuery
-		c.SelectTextOnOpen = next.SelectTextOnOpen
-		c.KeepLastOnNoSelection = next.KeepLastOnNoSelection
-		c.AutoRemoveComments = next.AutoRemoveComments
-		c.ReplaceNewlineSpace = next.ReplaceNewlineSpace
-		c.AutoSelectAllText = next.AutoSelectAllText
-		c.ReplaceCompatible = next.ReplaceCompatible
-		c.ForceCopy = next.ForceCopy
-		c.ForceCopyKind = next.ForceCopyKind
-		c.PreferAppleScriptAPI = next.PreferAppleScriptAPI
-		c.WindowConfig = settings.MergeWindowConfig(next.WindowConfig, settings.DefaultWindowConfig())
-		c.MaxHeightPct = next.MaxHeightPct
-		c.EnableHTTPServer = next.EnableHTTPServer
-		c.HTTPPort = next.HTTPPort
-		c.AutoWordSegment = next.AutoWordSegment
-		c.RemoveBooksExcerpt = next.RemoveBooksExcerpt
-		c.ShowGoogleLink = next.ShowGoogleLink
-		c.ShowAppleDictLink = next.ShowAppleDictLink
-		c.ShowEudicLink = next.ShowEudicLink
-		c.ShowQuickActionButton = next.ShowQuickActionButton
-		c.HideMainWindow = next.HideMainWindow
-		c.Pronunciation = next.Pronunciation
-		c.MarkdownRender = next.MarkdownRender
-		c.ShowInDock = next.ShowInDock
-		c.HideMenuBarIcon = next.HideMenuBarIcon
-		c.ShowOCRMenu = next.ShowOCRMenu
-		c.MenuBarIconStyle = next.MenuBarIconStyle
-		c.LoginItem = next.LoginItem
+		prev := *c
+		*c = next
+		// Preserve runtime/store-owned fields managed outside the settings form.
+		c.Pinned = prev.Pinned
+		c.Seed = prev.Seed
+		c.ShortcutSeed = prev.ShortcutSeed
+		c.MainX, c.MainY, c.MainW, c.MainH = prev.MainX, prev.MainY, prev.MainW, prev.MainH
+		c.SettingsX, c.SettingsY, c.SettingsW, c.SettingsH = prev.SettingsX, prev.SettingsY, prev.SettingsW, prev.SettingsH
+		c.SkippedUpdate = prev.SkippedUpdate
+		c.MenuBarIconStyle = prev.MenuBarIconStyle
 	})
 	return err
-}
-
-// hasEntryShortcut reports whether a trivially reachable action still has a
-// global key: with the tray hidden, one of these is the way back into the app.
-func hasEntryShortcut(cfg settings.Config) bool {
-	for _, slot := range []string{settings.SlotInput, settings.SlotSelection} {
-		for _, accel := range cfg.Shortcuts[slot] {
-			if strings.TrimSpace(accel) != "" {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // normalize trims every user-typed field, fills a missing label from the
@@ -407,12 +314,22 @@ func metaOf(category, kind string) (settings.ServiceType, bool) {
 	return settings.ServiceType{}, false
 }
 
+var randIDFallback atomic.Uint64
+
 func randomID() string {
 	b := make([]byte, 6)
 	if _, err := rand.Read(b); err != nil {
-		return "p" + hex.EncodeToString([]byte(err.Error()))[:12]
+		return fallbackRandomID()
 	}
 	return hex.EncodeToString(b)
+}
+
+// fallbackRandomID guarantees a fixed-width 12-char hex string even if
+// crypto/rand ever returns an error, so callers slicing randomID()[:4] never panic.
+func fallbackRandomID() string {
+	seq := randIDFallback.Add(1)
+	v := (uint64(time.Now().UnixNano()) ^ (seq * 0x9e3779b97f4a7c15)) & 0xffffffffffff
+	return fmt.Sprintf("%012x", v)
 }
 
 // AddProvider creates one configured instance of a service type, pre-filled with

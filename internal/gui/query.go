@@ -281,11 +281,7 @@ func (s *Service) ClipboardQuery() error {
 }
 
 func (s *Service) clipboardText() string {
-	text, ok := s.wails.Clipboard.Text()
-	if !ok {
-		return ""
-	}
-	return strings.TrimSpace(text)
+	return strings.TrimSpace(s.ClipboardText())
 }
 
 // ClipboardOCR recognizes the picture on the pasteboard — 剪贴板 OCR. It is the
@@ -366,11 +362,19 @@ func (s *Service) execute(runCtx context.Context, req query.Request, ticket uint
 	}
 
 	s.busy(req.Context, stageLabel(req))
+	presented := s.mainWindowVisible()
+	emitPart := func(partial *query.Response) {
+		allow := !presented
+		if allow {
+			presented = true
+		}
+		s.emitPartialWithPresent(partial, allow)
+	}
 	// A screenshot opens the panel on the crop itself. Waiting for the first
 	// partial — OCR text — left the screen unchanged for as long as recognition
 	// took, which is what made 截图翻译 feel slower than the gesture it is.
 	if len(req.Image) > 0 {
-		s.emitPartial(&query.Response{Context: req.Context, Mode: req.Mode,
+		emitPart(&query.Response{Context: req.Context, Mode: req.Mode,
 			TargetLang: req.TargetLang, ImageURL: query.DataURL(req.Image), Partial: true})
 	}
 	// The text is shown the moment OCR finishes; the translations replace this
@@ -381,7 +385,7 @@ func (s *Service) execute(runCtx context.Context, req query.Request, ticket uint
 			return
 		}
 		partial.Context, partial.Mode = req.Context, req.Mode
-		s.emitPartial(partial)
+		emitPart(partial)
 		s.busy(req.Context, "翻译中…")
 	})
 	if stale() {
@@ -511,20 +515,47 @@ func (s *Service) PanelLast() *query.Response {
 }
 
 // RetryOCR re-runs one recognition service on the stored crop, then rebuilds the
-// rest of the response from the text it produced.
+// rest of the response from the text it produced. It participates in run ticket
+// tracking and cancellation so a newer query cancels and supersedes it, and it
+// streams partial OCR/translation updates without stealing focus.
 func (s *Service) RetryOCR(providerID string) error {
-	s.mu.Lock()
-	crop := s.lastCrop
-	s.mu.Unlock()
+	crop := s.capture.cropCopy()
 	if len(crop) == 0 {
 		return errors.New("截图已过期，请重新截取")
 	}
 	base := s.snapshot()
-	s.busy(contextOf(base), "重新识别…")
+	scope := contextOf(base)
+	runCtx, ticket, cancel := s.beginRun(scope)
+	s.busy(scope, "重新识别…")
 	go func() {
-		s.emit(s.engine.RetryOCR(context.Background(), base, providerID, crop))
+		defer cancel()
+		s.executeRetryOCR(runCtx, scope, ticket, base, providerID, crop)
 	}()
 	return nil
+}
+
+func (s *Service) executeRetryOCR(runCtx context.Context, scope string, ticket uint64,
+	base *query.Response, providerID string, crop []byte) {
+	stale := func() bool { return !s.currentRun(scope, ticket) }
+	if stale() {
+		return
+	}
+	presented := s.mainWindowVisible()
+	res := s.engine.RetryOCRPartial(runCtx, base, providerID, crop, func(partial *query.Response) {
+		if stale() {
+			return
+		}
+		allow := !presented
+		if allow {
+			presented = true
+		}
+		s.emitPartialWithPresent(partial, allow)
+		s.busy(scope, "翻译中…")
+	})
+	if stale() {
+		return
+	}
+	s.emit(res)
 }
 
 // StopTranslate ends the streaming answer of one service in one window, the
@@ -537,17 +568,45 @@ func (s *Service) StopTranslate(context, providerID string) error {
 }
 
 // Retry re-runs a single dictionary or translation service on the current text,
-// leaving the other rows untouched.
+// leaving the other rows untouched. It uses ticket tracking, cancellation, and
+// streaming RetryPartial so stale retries never overwrite newer queries and
+// StopTranslate works during retries.
 func (s *Service) Retry(providerID string) error {
 	base := s.snapshot()
 	if base == nil || strings.TrimSpace(base.SourceText) == "" {
 		return errors.New("没有可翻译的文本")
 	}
-	s.busy(base.Context, "查询中…")
+	scope := contextOf(base)
+	runCtx, ticket, cancel := s.beginRun(scope)
+	s.busy(scope, "查询中…")
 	go func() {
-		s.emit(s.engine.Retry(context.Background(), base, providerID))
+		defer cancel()
+		s.executeRetry(runCtx, scope, ticket, base, providerID)
 	}()
 	return nil
+}
+
+func (s *Service) executeRetry(runCtx context.Context, scope string, ticket uint64,
+	base *query.Response, providerID string) {
+	stale := func() bool { return !s.currentRun(scope, ticket) }
+	if stale() {
+		return
+	}
+	presented := s.mainWindowVisible()
+	res := s.engine.RetryPartial(runCtx, base, providerID, func(partial *query.Response) {
+		if stale() {
+			return
+		}
+		allow := !presented
+		if allow {
+			presented = true
+		}
+		s.emitPartialWithPresent(partial, allow)
+	})
+	if stale() {
+		return
+	}
+	s.emit(res)
 }
 
 // ReTranslate re-runs every service of the current context.

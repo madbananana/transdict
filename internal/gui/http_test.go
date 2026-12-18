@@ -8,16 +8,30 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"transdict/internal/dict"
+	"transdict/internal/localapi"
 )
+
+func loopbackRequest(method, path, body string) *http.Request {
+	var r io.Reader
+	if body != "" {
+		r = strings.NewReader(body)
+	}
+	req := httptest.NewRequest(method, "http://127.0.0.1:8080"+path, r)
+	if method == http.MethodPost {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	return req
+}
 
 func TestHTTPServerGreetsOnTheRootPath(t *testing.T) {
 	s := &Service{cfg: testStore(t)}
 	rec := httptest.NewRecorder()
-	s.httpHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+	s.httpHandler().ServeHTTP(rec, loopbackRequest(http.MethodGet, "/", ""))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET / = %d, want 200", rec.Code)
 	}
@@ -26,9 +40,40 @@ func TestHTTPServerGreetsOnTheRootPath(t *testing.T) {
 	}
 	// The greeting is the root only: an unknown path is a 404, not the greeting.
 	miss := httptest.NewRecorder()
-	s.httpHandler().ServeHTTP(miss, httptest.NewRequest(http.MethodGet, "/nope", nil))
+	s.httpHandler().ServeHTTP(miss, loopbackRequest(http.MethodGet, "/nope", ""))
 	if miss.Code != http.StatusNotFound {
 		t.Errorf("GET /nope = %d, want 404", miss.Code)
+	}
+}
+
+func TestHTTPBridgeEnforcesSecurityMiddleware(t *testing.T) {
+	s := &Service{cfg: testStore(t)}
+	h := s.httpHandler()
+
+	// DNS rebinding / non-loopback Host rejected.
+	badHost := httptest.NewRequest(http.MethodGet, "http://evil.example/", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, badHost)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("non-loopback Host = %d, want 403", rec.Code)
+	}
+
+	// Cross-origin CSRF rejected.
+	badOrigin := loopbackRequest(http.MethodPost, "/detect", `{"text":"hello"}`)
+	badOrigin.Header.Set("Origin", "https://evil.example")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, badOrigin)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("cross-origin Origin = %d, want 403", rec.Code)
+	}
+
+	// Non-JSON Content-Type rejected.
+	badCT := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8080/detect", strings.NewReader(`{"text":"hi"}`))
+	badCT.Header.Set("Content-Type", "text/plain")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, badCT)
+	if rec.Code != http.StatusUnsupportedMediaType {
+		t.Errorf("text/plain POST = %d, want 415", rec.Code)
 	}
 }
 
@@ -44,8 +89,7 @@ func TestHTTPTranslateRejectsWhatItCannotAnswer(t *testing.T) {
 	}
 	for _, tc := range cases {
 		rec := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodPost, "/translate", strings.NewReader(tc.body))
-		s.httpHandler().ServeHTTP(rec, req)
+		s.httpHandler().ServeHTTP(rec, loopbackRequest(http.MethodPost, "/translate", tc.body))
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("%s: status = %d, want 400", tc.name, rec.Code)
 		}
@@ -59,7 +103,7 @@ func TestHTTPEndpointsRejectMissingInput(t *testing.T) {
 		"/detect": `{"text":"  "}`,
 	} {
 		rec := httptest.NewRecorder()
-		s.httpHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)))
+		s.httpHandler().ServeHTTP(rec, loopbackRequest(http.MethodPost, path, body))
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("POST %s = %d, want 400", path, rec.Code)
 		}
@@ -81,18 +125,18 @@ func TestServiceKindReadsEasydictServiceNames(t *testing.T) {
 		{"microsoft", "bing", "translate"},
 	}
 	for _, tc := range cases {
-		kind, category, ok := serviceKind(cfg, tc.name)
+		kind, category, ok := localapi.ServiceKind(cfg, tc.name)
 		if !ok || kind != tc.kind || category != tc.category {
-			t.Errorf("serviceKind(%q) = %q/%q/%v, want %q/%q", tc.name, kind, category, ok, tc.kind, tc.category)
+			t.Errorf("ServiceKind(%q) = %q/%q/%v, want %q/%q", tc.name, kind, category, ok, tc.kind, tc.category)
 		}
 	}
-	if _, _, ok := serviceKind(cfg, "Nope"); ok {
+	if _, _, ok := localapi.ServiceKind(cfg, "Nope"); ok {
 		t.Error("an unknown serviceType was accepted")
 	}
 }
 
 func TestDictionaryEntryKeepsEasydictJSONShape(t *testing.T) {
-	entry := dictionaryEntryOf(dict.Entry{
+	entry := localapi.DictionaryEntryOf(dict.Entry{
 		Word:      "hello",
 		Phonetics: []dict.Phonetic{{Lang: "en", Symbol: "həˈləʊ", Audio: "https://audio.test/hello"}},
 		Definitions: []dict.Definition{
@@ -115,7 +159,7 @@ func TestDictionaryEntryKeepsEasydictJSONShape(t *testing.T) {
 		t.Errorf("tags = %+v", entry.Tags)
 	}
 
-	data, err := json.Marshal(translationResponse{
+	data, err := json.Marshal(localapi.TranslationResponse{
 		TranslatedText:  "你好",
 		SourceLanguage:  "en",
 		HTMLStrings:     []string{"<p>你好</p>"},
@@ -133,18 +177,18 @@ func TestDictionaryEntryKeepsEasydictJSONShape(t *testing.T) {
 
 func TestDictionaryEntryFromSkipsAWordlessAnswer(t *testing.T) {
 	wordless := []dict.Result{{Entries: []dict.Entry{{Word: "hello", Text: "a greeting"}}}}
-	if got := dictionaryEntryFrom(wordless); got != nil {
+	if got := localapi.DictionaryEntryFrom(wordless); got != nil {
 		t.Errorf("an entry with only text became %+v, want no dictionaryEntry", got)
 	}
 	word := []dict.Result{{Entries: []dict.Entry{{Word: "hello",
 		Definitions: []dict.Definition{{Pos: "int.", Meanings: []string{"你好"}}}}}}}
-	got := dictionaryEntryFrom(word)
+	got := localapi.DictionaryEntryFrom(word)
 	if got == nil || len(got.Parts) != 1 {
-		t.Fatalf("dictionaryEntryFrom(word) = %+v, want one part", got)
+		t.Fatalf("DictionaryEntryFrom(word) = %+v, want one part", got)
 	}
 }
 
-func TestSyncHTTPServerListensAndStops(t *testing.T) {
+func TestSyncHTTPServerListensAndStopsConcurrently(t *testing.T) {
 	probe, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("probe: %v", err)
@@ -154,6 +198,8 @@ func TestSyncHTTPServerListensAndStops(t *testing.T) {
 
 	store := testStore(t)
 	s := &Service{cfg: store}
+	t.Cleanup(s.stopHTTPServer)
+
 	cfg := store.Get()
 	cfg.EnableHTTPServer = true
 	cfg.HTTPPort = strconv.Itoa(port)
@@ -179,8 +225,24 @@ func TestSyncHTTPServerListensAndStops(t *testing.T) {
 		t.Fatalf("server never answered: %v", lastErr)
 	}
 
+	// Concurrent Sync toggle calls must be serialized and race-free.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			c := cfg
+			c.EnableHTTPServer = i%2 == 0
+			s.syncHTTPServer(c)
+		}(i)
+	}
+	wg.Wait()
+
 	cfg.EnableHTTPServer = false
 	s.syncHTTPServer(cfg)
+	if s.localAPI().Running() {
+		t.Error("server still marked running after EnableHTTPServer=false")
+	}
 	if _, err := http.Get(url); err == nil {
 		t.Error("the server still answers after 启用 HTTP 服务 was turned off")
 	}

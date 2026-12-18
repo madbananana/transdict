@@ -23,9 +23,12 @@ const (
 // goroutine because a message dialog is a modal loop, and the hotkey callback
 // that ends up here has to return.
 func (s *Service) offerPermission(title, body, pane string) {
+	if s.wails == nil {
+		return
+	}
 	dialog := s.wails.Dialog.Info().SetTitle(title).SetMessage(body)
 	dialog.AddButton(l10n.T("打开系统设置")).OnClick(func() {
-		if err := s.wails.Browser.OpenURL(pane); err != nil {
+		if err := s.openURL(pane); err != nil {
 			log.Printf("transdict: 打开系统设置失败: %v", err)
 		}
 	})
@@ -66,5 +69,7 @@ func (s *Service) relaunch() {
 		return
 	}
 	go func() { _ = cmd.Wait() }()
-	s.wails.Quit()
+	if s.wails != nil {
+		s.wails.Quit()
+	}
 }

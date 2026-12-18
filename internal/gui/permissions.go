@@ -49,5 +49,5 @@ func (s *Service) OpenPermission(name string) error {
 	if pane == "" {
 		return errors.New("当前平台没有该权限设置")
 	}
-	return s.wails.Browser.OpenURL(pane)
+	return s.openURL(pane)
 }
