@@ -1,26 +1,25 @@
-// One webview bundle serves every window, so the hash decides which view a
-// window renders. Go owns the URLs; adding a view here without a window that
-// asks for it is harmless, and vice versa would show a blank panel.
-import CaptureOverlay from './CaptureOverlay'
-import LogsWindow from './LogsWindow'
-import OcrWindow from './OcrWindow'
-import Panel from './Panel'
-import QueryIcon from './QueryIcon'
-import SettingsWindow from './SettingsWindow'
-import UpdateWindow from './UpdateWindow'
-import { useEffect } from 'react'
-import { SettingsService, applyTheme } from './api'
-import { applyLocale } from './i18n'
+// Hash-based multi-window router with per-window code splitting via React.lazy.
+// Go owns the window hash URLs; each window only loads the chunk it renders.
+import { Suspense, lazy, useEffect } from 'react'
+import { SettingsService, safeCall } from './services/api'
+import { setLocale, useLocale } from './services/i18n'
+import { applyFontSize, applyTheme } from './services/theme'
+
+const Panel = lazy(() => import('./features/panel/Panel'))
+const SettingsWindow = lazy(() => import('./features/settings/SettingsWindow'))
+const OcrWindow = lazy(() => import('./features/ocr/OcrWindow'))
+const CaptureOverlay = lazy(() => import('./features/capture/CaptureOverlay'))
+const UpdateWindow = lazy(() => import('./features/update/UpdateWindow'))
+const LogsWindow = lazy(() => import('./features/logs/LogsWindow'))
+const QueryIcon = lazy(() => import('./features/queryicon/QueryIcon'))
 
 export type View = 'panel' | 'queryicon' | 'capture' | 'settings' | 'ocr' | 'logs' | 'update'
 
-export function hashRoute(): { view: View; frame: number; live: boolean } {
-  const parts = window.location.hash.replace(/^#\/?/, '').split('/')
+export function hashRoute(hash: string = window.location.hash): { view: View; frame: number; live: boolean } {
+  const parts = hash.replace(/^#\/?/, '').split('/')
   switch (parts[0]) {
     case 'capture':
       return { view: 'capture', frame: Number(parts[1] || '0') || 0, live: false }
-    // shot is the live marquee: a transparent sheet over the running screen,
-    // with the pixels read only after the selection is released.
     case 'shot':
       return { view: 'capture', frame: Number(parts[1] || '0') || 0, live: true }
     case 'queryicon':
@@ -39,25 +38,41 @@ export function hashRoute(): { view: View; frame: number; live: boolean } {
 
 export default function App() {
   const route = hashRoute()
-  // Every window needs the saved appearance at load, not only the ones that
-  // happen to render a preference form. Without this the settings window and
-  // the OCR preview started in the system palette even when the app was set to
-  // 深色. The screenshot overlay is the exception: it draws dark chrome over a
-  // picture, and a light theme would paint its hints dark on dark.
-  useEffect(() => {
-    void SettingsService.Get()
-      .then((cfg) => {
-        if (route.view !== 'capture') applyTheme(cfg.theme)
-        applyLocale(cfg.uiLang)
-      })
-      .catch(() => undefined)
-  }, [])
+  // Subscribe the root shell to reactive locale switches so views re-render
+  // immediately without forcing a disruptive location.reload().
+  useLocale()
 
-  if (route.view === 'capture') return <CaptureOverlay frame={route.frame} live={route.live} />
-  if (route.view === 'queryicon') return <QueryIcon />
-  if (route.view === 'settings') return <SettingsWindow />
-  if (route.view === 'ocr') return <OcrWindow />
-  if (route.view === 'logs') return <LogsWindow />
-  if (route.view === 'update') return <UpdateWindow />
-  return <Panel />
+  useEffect(() => {
+    let live = true
+    void safeCall(SettingsService.Get()).then((cfg) => {
+      if (!live || !cfg) return
+      if (route.view !== 'capture') applyTheme(cfg.theme)
+      if (cfg.resultFont) applyFontSize(cfg.resultFont)
+      if (cfg.uiLang) setLocale(cfg.uiLang)
+    })
+    return () => {
+      live = false
+    }
+  }, [route.view])
+
+  const renderView = () => {
+    switch (route.view) {
+      case 'capture':
+        return <CaptureOverlay frame={route.frame} live={route.live} />
+      case 'queryicon':
+        return <QueryIcon />
+      case 'settings':
+        return <SettingsWindow />
+      case 'ocr':
+        return <OcrWindow />
+      case 'logs':
+        return <LogsWindow />
+      case 'update':
+        return <UpdateWindow />
+      default:
+        return <Panel />
+    }
+  }
+
+  return <Suspense fallback={<div className="td-route-fallback" />}>{renderView()}</Suspense>
 }

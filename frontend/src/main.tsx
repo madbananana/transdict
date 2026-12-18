@@ -1,23 +1,26 @@
 import ReactDOM from 'react-dom/client'
-// Imported rather than linked from /style.css in index.html: the bundler then
-// fingerprints the file, so an updated build never reuses WebKit's cached copy
-// of the previous stylesheet.
+// Stylesheet cascade: base -> legacy style.css (removed in Wave 2B) -> tokens
+// (override with WCAG AA verified tokens) -> primitives -> feature stylesheets.
+import './styles/base.css'
 import './style.css'
+import './styles/tokens.css'
+import './styles/primitives.css'
+import './styles/panel.css'
+import './styles/result.css'
+import './styles/settings.css'
+import './styles/windows.css'
 import App from './App'
-import { isMac } from './api'
+import { isMac } from './services/api'
 
-// Windows keeps no native title bar (the three windows draw their own), so the
-// header does not reserve the traffic-light gutter or repeat the system frame.
 if (!isMac) {
   document.documentElement.classList.add('not-mac')
 }
 
-// WebKit reports a clicked button as :focus-visible too, so its ring lingers on
-// whatever was just pressed. The flag below is set only while the keyboard is
-// the last thing used, which is when the ring is actually useful.
-const keyboard = () => document.documentElement.classList.add('kbd-nav')
-const pointer = () => document.documentElement.classList.remove('kbd-nav')
-window.addEventListener('keydown', keyboard, true)
-window.addEventListener('pointerdown', pointer, true)
+// Show keyboard focus rings only while keyboard navigation is active so mouse
+// clicks in WebKit do not leave persistent outlines on pressed buttons.
+const onKeyboard = () => document.documentElement.classList.add('kbd-nav')
+const onPointer = () => document.documentElement.classList.remove('kbd-nav')
+window.addEventListener('keydown', onKeyboard, true)
+window.addEventListener('pointerdown', onPointer, true)
 
 ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(<App />)

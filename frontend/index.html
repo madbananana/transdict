@@ -3,25 +3,29 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <!-- The screenshot overlay paints on top of the frozen frame. Between its
-         first paint and the image arriving, it must be black like the window,
-         never the light theme's paper colour; its own chrome is dark too. The
-         live overlay (#/shot) is a transparent sheet over the running screen,
-         so its page must stay see-through from the first paint. -->
+    <!-- Resolve initial theme & special transparent/dark window boot classes
+         before React mounts so no window flashes the wrong canvas color. -->
     <script>
-      if (location.hash.indexOf('#/capture') === 0) {
-        document.documentElement.dataset.theme = 'dark'
-        document.documentElement.classList.add('capture-boot')
-      } else if (location.hash.indexOf('#/shot') === 0) {
-        document.documentElement.dataset.theme = 'dark'
-        document.documentElement.classList.add('shot-live')
-      } else if (location.hash.indexOf('#/queryicon') === 0) {
-        // The 划词查询图标 window is transparent; without this the page's own
-        // dark surface paints a square behind the round button until React has
-        // mounted, which on Windows is long enough to see.
-        document.documentElement.dataset.theme = 'dark'
-        document.documentElement.classList.add('qicon-window')
-      }
+      (function () {
+        var root = document.documentElement
+        var h = location.hash || ''
+        if (h.indexOf('#/capture') === 0) {
+          root.dataset.theme = 'dark'
+          root.classList.add('capture-boot')
+        } else if (h.indexOf('#/shot') === 0) {
+          root.dataset.theme = 'dark'
+          root.classList.add('shot-live')
+        } else if (h.indexOf('#/queryicon') === 0) {
+          root.dataset.theme = 'dark'
+          root.classList.add('qicon-window')
+        } else {
+          var dark = true
+          try {
+            dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
+          } catch (_) {}
+          root.dataset.theme = dark ? 'dark' : 'light'
+        }
+      })()
     </script>
     <title>Transdict</title>
   </head>

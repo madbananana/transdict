@@ -904,7 +904,7 @@ export function DictCard({ item, notice, resetKey, lang, onEdit, anki, translati
   )
 }
 
-export function EntryView({ entry, notice, onEdit }: {
+export function EntryView({ entry, notice: _notice, onEdit }: {
   entry: Entry; notice?: Notice; onEdit?: (text: string) => void
 }) {
   // A sentence dictionary repeats the whole query as every entry's headword.
